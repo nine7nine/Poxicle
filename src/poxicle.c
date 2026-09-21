@@ -399,6 +399,16 @@ static void emit_segment(PoxEngine *e, PoxInstance *out, size_t *count, size_t c
   double step = blk + gap;
   int blocks = (int) (seg_len / step);
   if (blocks < 1) blocks = 1;
+  /* Cap a tail at one full perimeter's worth of blocks. A tail longer than the
+   * ring can't read as "longer" — it just wraps and re-overlaps the same pixels
+   * (no visible gain), yet those extra blocks still spend the per-tick draw
+   * budget. With a long tail + thin blocks that budget used to overflow, so
+   * emit_segment hit `*count >= cap` and truncated a tail mid-segment — the "odd
+   * short particle". emit_kind already clamps its segments (clamped_seg); this
+   * gives the ambient/fireworks burst path an equivalent, look-preserving bound
+   * (a tail up to one full ring is unchanged; only the invisible overlap is cut). */
+  int ring_blocks = (int) (perim / step);
+  if (ring_blocks >= 1 && blocks > ring_blocks) blocks = ring_blocks;
 
   double d = fmod(head_d + perim, perim);
   double delta = trail_dir * step;
@@ -517,13 +527,30 @@ static void ambient_fire(PoxEngine *e)
   e->ambient_due_s = 0.0;
   if (!e->ambient) return;
 
-  burst_begin(e, 0, rnd01(e) * e->perim, burst_palette_color(e));
+  /* Fire the lead burst NOW into a FREE slot. This used to always write slot 0,
+   * which clobbered whatever burst was still animating there. For fast bursts
+   * that was invisible (slot 0 had already finished), but a slow/long setting
+   * makes bursts outlive the gap between volleys (duration 0.8/speed s vs. a
+   * volley gap of at most ~0.72/speed s), so the in-flight burst got cut off
+   * abruptly and restarted with a short tail. Never overwrite an active slot; if
+   * the whole fan is still busy, skip this volley — a handful of concurrent
+   * bursts is the intended density anyway. */
+  int lead = -1;
+  for (int i = 0; i < e->burst_count; i++)
+    if (!burst_active(&e->bursts[i])) { lead = i; break; }
+  if (lead >= 0)
+    burst_begin(e, lead, rnd01(e) * e->perim, burst_palette_color(e));
 
-  for (int i = 1; i < e->burst_count; i++) {
-    if (burst_active(&e->bursts[i])) continue;
-    int lo = (int) (150 * i * e->burst_spread);
-    int hi = (int) (600 * i * e->burst_spread);
+  /* Stagger the rest of the fan into the remaining free slots. `stagger` ramps
+   * the delay independently of the physical slot index, so which free slots we
+   * happen to land in no longer perturbs the timing. */
+  int stagger = 1;
+  for (int i = 0; i < e->burst_count; i++) {
+    if (i == lead || burst_active(&e->bursts[i])) continue;
+    int lo = (int) (150 * stagger * e->burst_spread);
+    int hi = (int) (600 * stagger * e->burst_spread);
     e->bursts[i].due_s = e->now_s + rnd_range(e, lo > 50 ? lo : 50, hi > 100 ? hi : 100) / 1000.0;
+    stagger++;
   }
   ambient_schedule(e);
 }
