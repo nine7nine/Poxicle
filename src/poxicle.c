@@ -50,6 +50,15 @@ struct PoxEngine {
   PoxColor    palette[POX_PALETTE_MAX];  /* ambient/fireworks burst colours */
   int         palette_n;       /* 0 => use the built-in muted default */
 
+  /* Colour selection state so palette colours don't repeat back-to-back or always
+   * appear in the same order. Bursts (ambient/fireworks) deal from a shuffle bag;
+   * geometric presets index a per-cycle shuffled permutation (reshuffled each loop). */
+  uint8_t     pal_bag[POX_PALETTE_MAX];  /* shuffled deal order for bursts */
+  int         pal_bag_pos;               /* next slot to deal; >= pal_bag_n = exhausted */
+  int         pal_bag_n;                 /* palette size the current bag was built for */
+  int         pal_last;                  /* last index dealt (-1 = none) — anti-repeat */
+  uint8_t     pal_perm[POX_PALETTE_MAX]; /* per-cycle permutation for geometric presets */
+
   int         kind;            /* PoxKind: emission pattern */
   int         reverse;         /* geometric kinds: current travel direction (0/1) */
   int         reverse_mode;    /* 0 fwd, 1 rev, 2 loop (alternate each cycle) */
@@ -160,13 +169,52 @@ int pox_palette_colors(int id, PoxColor *out, int max)
   return n;
 }
 
-/* Pick the next burst colour: sample the engine's active palette, or fall back
- * to the built-in Muted set when none has been assigned (palette_n == 0). */
+/* Fisher-Yates shuffle of [0,n) into dst using the engine RNG. When `avoid` is a
+ * valid index and n > 1, guarantee dst[0] != avoid so a fresh deal can't lead with
+ * the colour that was just used (no back-to-back repeat across a reshuffle). */
+static void pal_shuffle(PoxEngine *e, uint8_t *dst, int n, int avoid)
+{
+  for (int i = 0; i < n; i++) dst[i] = (uint8_t) i;
+  for (int i = n - 1; i > 0; i--) {
+    int j = (int) (rnd(e) % (uint32_t) (i + 1));
+    uint8_t t = dst[i]; dst[i] = dst[j]; dst[j] = t;
+  }
+  if (avoid >= 0 && n > 1 && dst[0] == (uint8_t) avoid) {
+    uint8_t t = dst[0]; dst[0] = dst[1]; dst[1] = t;
+  }
+}
+
+/* Deal the next palette index from the shuffle bag: every colour is used once
+ * before any repeats, each fresh deal is reshuffled, and a deal never leads with
+ * the previous colour. Replaces a plain rnd()%n, which clustered and repeated. */
+static int pal_draw(PoxEngine *e, int n)
+{
+  if (n <= 1) return 0;
+  if (e->pal_bag_n != n || e->pal_bag_pos >= n) {
+    pal_shuffle(e, e->pal_bag, n, e->pal_bag_n == n ? e->pal_last : -1);
+    e->pal_bag_pos = 0;
+    e->pal_bag_n   = n;
+  }
+  int idx = e->pal_bag[e->pal_bag_pos++];
+  e->pal_last = idx;
+  return idx;
+}
+
+/* Reshuffle the per-cycle palette permutation the geometric presets index through,
+ * so a preset's colours vary each loop instead of marching 0,1,2,3,… every cycle. */
+static void preset_reshuffle(PoxEngine *e)
+{
+  if (e->palette_n > 1)
+    pal_shuffle(e, e->pal_perm, e->palette_n, e->pal_perm[e->palette_n - 1]);
+}
+
+/* Pick the next burst colour: deal from the engine's active palette, or from the
+ * built-in Muted set when none has been assigned (palette_n == 0). */
 static PoxColor burst_palette_color(PoxEngine *e)
 {
   if (e->palette_n > 0)
-    return e->palette[rnd(e) % (uint32_t) e->palette_n];
-  return POX_BUILTIN_PALETTES[0].cols[rnd(e) % (uint32_t) POX_BUILTIN_PALETTES[0].n];
+    return e->palette[pal_draw(e, e->palette_n)];
+  return POX_BUILTIN_PALETTES[0].cols[pal_draw(e, POX_BUILTIN_PALETTES[0].n)];
 }
 
 /* Pick a palette colour for a geometric/scroll preset segment. `key` selects the
@@ -177,7 +225,7 @@ static PoxColor burst_palette_color(PoxEngine *e)
 static PoxColor preset_palette_color(const PoxEngine *e, int key, PoxColor fallback)
 {
   if (e->palette_n > 0)
-    return e->palette[((unsigned) key) % (unsigned) e->palette_n];
+    return e->palette[e->pal_perm[((unsigned) key) % (unsigned) e->palette_n]];
   return fallback;
 }
 
@@ -582,6 +630,9 @@ PoxEngine *pox_engine_new(void)
   e->proc_progress = -1.0;
   for (int i = 0; i < POX_MAX_BURSTS; i++)
     e->bursts[i].progress = -1.0;
+  e->pal_last = -1;                          /* no colour dealt yet */
+  for (int i = 0; i < POX_PALETTE_MAX; i++)
+    e->pal_perm[i] = (uint8_t) i;            /* identity permutation until first reshuffle */
   pox_tunables_default(&e->tune);
   return e;
 }
@@ -639,10 +690,14 @@ void pox_engine_set_ambient(PoxEngine *e, int enabled)
 void pox_engine_set_palette_colors(PoxEngine *e, const PoxColor *cols, int n)
 {
   if (!e) return;
-  if (!cols || n <= 0) { e->palette_n = 0; return; }   /* reset to built-in default */
+  if (!cols || n <= 0) { e->palette_n = 0; e->pal_bag_n = 0; e->pal_last = -1; return; }
   if (n > POX_PALETTE_MAX) n = POX_PALETTE_MAX;
   for (int i = 0; i < n; i++) e->palette[i] = cols[i];
   e->palette_n = n;
+  /* New palette size: rebuild the bag on next deal and reset the permutation to
+   * identity (kept in range; reshuffled at the next geometric cycle). */
+  e->pal_bag_n = 0; e->pal_bag_pos = 0; e->pal_last = -1;
+  for (int i = 0; i < POX_PALETTE_MAX; i++) e->pal_perm[i] = (uint8_t) i;
 }
 
 void pox_engine_set_palette(PoxEngine *e, int id)
@@ -707,6 +762,7 @@ void pox_engine_set_kind(PoxEngine *e, PoxKind kind, int reverse, PoxColor color
     /* Snapshot the tunables (already set by the caller) and arm the looping
      * timeline; tick() re-arms it on completion so the motion is continuous. */
     pox_engine_set_ambient(e, 0);
+    preset_reshuffle(e);   /* shuffle the first pass; tick reshuffles once each pass completes */
     e->proc_tune       = e->tune;
     e->proc_duration_s = proc_duration_ms(kind, e->tune.speed) / 1000.0;
     /* Constant-speed motions run linear; the rest ease-out for a nicer pulse. */
@@ -1139,6 +1195,8 @@ size_t pox_engine_tick(PoxEngine *e, double dt, PoxInstance *out, size_t cap)
       e->proc_start_s  = e->now_s;
       e->proc_progress = 0.0;
       e->proc_cycle++;                         /* step the palette colour each cycle */
+      if (e->palette_n > 1 && e->proc_cycle % e->palette_n == 0)
+        preset_reshuffle(e);                   /* reshuffle once a full pass is used (no repeats) */
       if (e->reverse_mode == 2)                /* loop: alternate direction */
         e->reverse = !e->reverse;
     } else {
