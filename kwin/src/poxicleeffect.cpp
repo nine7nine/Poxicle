@@ -546,6 +546,20 @@ void PoxicleEffect::pointActiveAt(KWin::EffectWindow *w)
     KWin::effects->addRepaintFull();
 }
 
+// Ensure the per-frame scratch can hold one full ring's worth of instances for a
+// window of geometry g. emit_segment caps each tail at one perimeter of blocks, so
+// the most any engine can emit is POX_MAX_BURSTS (8) * 2 segments * (perim/step);
+// with the smallest possible step (1px) that is 16 * perim = 32 * (w + h). Sizing
+// to that guarantees a burst is never truncated mid-tail. Memory only (the tick's
+// consumer loop iterates the returned count, not the capacity); grows monotonically
+// to the largest window seen, so it settles after the first frame per size.
+void PoxicleEffect::ensureScratch(const QRectF &g)
+{
+    const size_t need = size_t(32.0 * (g.width() + g.height())) + 64;
+    if (m_scratch.size() < need)
+        m_scratch.resize(need);
+}
+
 void PoxicleEffect::slotWindowActivated(KWin::EffectWindow *w)
 {
     KWin::EffectWindow *old = m_activeWindow;
@@ -614,6 +628,11 @@ void PoxicleEffect::prePaintScreen(KWin::ScreenPrePaintData &data)
                 applyPanelEdgeMask(w, fx.engine);
             fx.geom = g;
 
+            // A long tail + thin blocks can demand up to POX_MAX_BURSTS*2*(perim/step)
+            // instances. Size the scratch to one full ring's worth so a burst is never
+            // truncated mid-tail (the "odd short particle"). Memory-only; grows to the
+            // largest window seen. See emit_segment's ring_blocks clamp.
+            ensureScratch(g);
             const size_t n = pox_engine_tick(fx.engine, dt,
                                              m_scratch.data(), m_scratch.size());
 
@@ -646,6 +665,7 @@ void PoxicleEffect::prePaintScreen(KWin::ScreenPrePaintData &data)
                 pox_engine_set_surface(m_activeEngine, int(g.width()), int(g.height()), 1);
             m_activeGeom = g;
 
+            ensureScratch(g);   // hold one full ring; never truncate a tail (see above)
             const size_t n = pox_engine_tick(m_activeEngine, dt,
                                              m_scratch.data(), m_scratch.size());
             const float ox = float(g.x());

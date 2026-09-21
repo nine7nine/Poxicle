@@ -122,6 +122,8 @@ private:
     void armRestore(KWin::EffectWindow *w);       // start an un-minimize/un-hide hold on w
     bool restoreHeld(KWin::EffectWindow *w) const;// true while w's timed (non-affine) hold runs
 
+    void ensureScratch(const QRectF &g);          // grow m_scratch to hold one full ring for geom g
+
     // External-source helpers.
     void        bindStreams();                    // bind unbound streams to a pid-matched window
     void        dropStream(int pid);              // unmap + close + erase a registered stream
