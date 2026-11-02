@@ -749,7 +749,7 @@ void PoxicleEffect::prePaintWindow(KWin::RenderView *view, KWin::EffectWindow *w
     KWin::effects->prePaintWindow(view, w, data);
 }
 
-void PoxicleEffect::paintWindow(const KWin::RenderTarget &renderTarget,
+bool PoxicleEffect::paintWindow(const KWin::RenderTarget &renderTarget,
                                 const KWin::RenderViewport &viewport,
                                 KWin::EffectWindow *w, int mask,
                                 const KWin::Region &deviceRegion,
@@ -760,7 +760,9 @@ void PoxicleEffect::paintWindow(const KWin::RenderTarget &renderTarget,
     // over these particles — so a window's particles are correctly occluded by the
     // windows in front of it. (The old paintScreen() path drew every window's
     // particles above the whole scene, so they floated over everything.)
-    KWin::effects->paintWindow(renderTarget, viewport, w, mask, deviceRegion, data);
+    // KWin 6.8 made paintWindow return bool (did-paint); propagate the chain's
+    // result on every exit path — our particle overlay never changes that answer.
+    const bool painted = KWin::effects->paintWindow(renderTarget, viewport, w, mask, deviceRegion, data);
 
     // A FOREIGN AFFINE transform on this window — overview, desktop grid, Squash,
     // Glide, maximize — would leave our particles drawn at the settled frameGeometry,
@@ -781,14 +783,14 @@ void PoxicleEffect::paintWindow(const KWin::RenderTarget &renderTarget,
     if (auto rit = m_restore.find(w); rit != m_restore.end()) {
         if (affine) {
             rit->second.sawScale = true;   // affine restore: release on scale settle
-            return;
+            return painted;
         }
         if (rit->second.sawScale)
             m_restore.erase(rit);          // that affine restore has settled -> release
         else if (rit->second.until.count() != 0 && m_lastPresent < rit->second.until)
-            return;                        // non-affine restore (Magic Lamp) still playing
+            return painted;                // non-affine restore (Magic Lamp) still playing
     } else if (affine) {
-        return;                            // foreign affine transform, no restore pending
+        return painted;                    // foreign affine transform, no restore pending
     }
 
     auto it = m_windows.find(w);
@@ -797,7 +799,7 @@ void PoxicleEffect::paintWindow(const KWin::RenderTarget &renderTarget,
     ExtStream *st = streamFor(w);
     const bool ext = (st && !st->instances.empty());
     if ((!perApp && !overlay && !ext) || !m_gl || !visible(w))
-        return;
+        return painted;
 
     // poxicle-gl clobbers program / VAO / array buffer / blend and does not
     // restore — save & restore here so KWin's own rendering is undisturbed.
@@ -845,6 +847,7 @@ void PoxicleEffect::paintWindow(const KWin::RenderTarget &renderTarget,
     else
         glDisable(GL_BLEND);
     glBlendFuncSeparate(GLenum(sRgb), GLenum(dRgb), GLenum(sAlpha), GLenum(dAlpha));
+    return painted;
 }
 
 void PoxicleEffect::postPaintScreen()
