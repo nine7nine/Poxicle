@@ -156,7 +156,7 @@
 <tbody>
 <tr>
 <td> Class / plugin </td>
-<td> <code>PoxicleEffect</code> → <code>poxicle_kwin.so</code> in <code>kwin/effects/plugins</code> </td>
+<td> <code>PoxicleEffect</code> in <code>/usr/lib/poxicle/poxicle-kwin-effect-&lt;stamp&gt;.so</code>, loaded by the plugin <code>poxicle.so</code> in <code>kwin/effects/plugins</code> </td>
 </tr>
 <tr>
 <td> Factory </td>
@@ -306,7 +306,7 @@
 
 <p>The only thing that configures the running effect is the standalone <a href="configurator.gen.html">GTK4 configurator</a> (<code>poxicle-config</code>) and the neutral file it writes. The bundled <strong>KCM</strong> (<code>kwin_poxicle_config.so</code>, the &ldquo;Configure&rdquo; button in System Settings) is <strong>vestigial and not used</strong>: its <code>load()</code>/<code>save()</code> still target the legacy <code>kwinrc [Effect-poxicle_kwin]</code> group, which <code>poxconfig.cpp</code> no longer reads, so edits made there have no effect on the ring. Configure the effect with <code>poxicle-config</code>.</p>
 
-<p>Because the plugin is loaded into the running compositor, recompiled effect or engine code does <strong>not</strong> hot-reload — applying it requires a real KWin restart (log out / log back in on Wayland). Palette and rule edits from the configurator <em>do</em> apply live, via the D-Bus reconfigure. During development the effect is iterated in a nested <code>kwin_wayland</code> via <code>run-nested.sh</code> (and <code>run-nested-chiguiro.sh</code>, which launches Chiguiro with <code>KGX_POXICLE=compositor</code> to drive the stream path).</p>
+<p>KWin never unloads a plugin&rsquo;s library, and reloading by the same path hands back the copy already in memory. So the effect is split in two. The plugin KWin loads, <code>poxicle.so</code>, is a small loader that never changes (<code>src/poxicleloader.cpp</code>). The effect itself is installed as <code>/usr/lib/poxicle/poxicle-kwin-effect-&lt;stamp&gt;.so</code> under a new file name every install, behind a fixed symlink. Each effect load resolves the symlink and opens that never-seen path, so <code>kwin/reload.sh</code> (D-Bus <code>unloadEffect</code> + <code>loadEffect poxicle</code>, run by the installer) puts <strong>new effect and engine code live without logging out</strong>. The loader refuses a library built for a different KWin, so only a KWin upgrade needs a re-login. Palette and rule edits from the configurator <em>do</em> apply live, via the D-Bus reconfigure. During development the effect is iterated in a nested <code>kwin_wayland</code> via <code>run-nested.sh</code> (and <code>run-nested-chiguiro.sh</code>, which launches Chiguiro with <code>KGX_POXICLE=compositor</code> to drive the stream path).</p>
 
 <h2 id="10-design-rules">10. Design rules</h2>
 

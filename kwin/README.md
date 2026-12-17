@@ -35,10 +35,11 @@ there is no `--windowed` flag in KWin 6.)
 ```bash
 # isolated throwaway config, effect pre-enabled
 mkdir -p /tmp/pox-kwin-test
-kwriteconfig6 --file /tmp/pox-kwin-test/kwinrc --group Plugins --key poxicle_kwinEnabled true
+kwriteconfig6 --file /tmp/pox-kwin-test/kwinrc --group Plugins --key poxicleEnabled true
 
 # nested KWin: own dbus + own config, plugin loaded from build/
-QT_PLUGIN_PATH="$PWD/build/bin" XDG_CONFIG_HOME=/tmp/pox-kwin-test \
+QT_PLUGIN_PATH="$PWD/build/bin" POXICLE_KWIN_IMPL="$PWD/build/bin/poxicle-kwin-effect.so" \
+  XDG_CONFIG_HOME=/tmp/pox-kwin-test \
   dbus-run-session -- kwin_wayland --width 1600 --height 1000 konsole
 ```
 

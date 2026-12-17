@@ -62,7 +62,8 @@ The [KWin effect](kwin-effect.gen.html) is a separate CMake project (`kwin/CMake
 
 | Target | Kind | Installed to |
 | --- | --- | --- |
-| `poxicle_kwin` | the effect | `kwin/effects/plugins` |
+| `poxicle` | the loader plugin KWin loads | `kwin/effects/plugins` |
+| `poxicle-kwin-effect` | the effect itself, installed as `poxicle-kwin-effect-<stamp>.so` + symlink | `/usr/lib/poxicle` |
 | `kwin_poxicle_config` | the Configure KCM | `kwin/effects/configs` |
 | `poxbridge-test` | a standalone stream producer (dev only) | not installed |
 
@@ -76,7 +77,7 @@ Three scripts cover the three install shapes:
 - **`kwin/install.sh`** installs only the effect, into a dedicated `build-install` dir so it doesn't disturb the nested-KWin dev build, with the same plugin-dir flag and cache refresh.
 - **`gnome/install.sh`** installs the GI binding to the system prefix (so gjs finds `gi://Poxicle`) and symlinks the extension into `~/.local/share/gnome-shell/extensions/`, then enables it.
 
-The installed footprint is `/usr/bin/poxicle-config`, `/usr/lib/qt6/plugins/kwin/effects/{plugins/poxicle_kwin.so, configs/kwin_poxicle_config.so}`, and the binding artifacts above. Neither compositor effect hot-reloads recompiled code: applying new effect, engine, or extension code requires a real session restart (log out / log back in on Wayland), though palette and rule edits from the configurator apply live via the KWin reconfigure / the GNOME file monitor.
+The installed footprint is `/usr/bin/poxicle-config`, `/usr/lib/qt6/plugins/kwin/effects/{plugins/poxicle.so, configs/kwin_poxicle_config.so}`, `/usr/lib/poxicle/poxicle-kwin-effect*.so`, and the binding artifacts above. New KWin effect and engine code goes live without logging out: the installer runs `kwin/reload.sh`, and the loader plugin opens the newest installed effect library (see [The KWin Effect](kwin-effect.gen.html)). Only a KWin upgrade needs a re-login. The GNOME extension needs a real session restart (log out / log back in on Wayland) for new code. In both cases palette and rule edits from the configurator apply live via the KWin reconfigure / the GNOME file monitor.
 
 ## 6. The demos
 

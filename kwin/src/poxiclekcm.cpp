@@ -261,7 +261,7 @@ void PoxicleKcm::save()
     QDBusMessage msg = QDBusMessage::createMethodCall(
         QStringLiteral("org.kde.KWin"), QStringLiteral("/Effects"),
         QStringLiteral("org.kde.kwin.Effects"), QStringLiteral("reconfigureEffect"));
-    msg << QStringLiteral("poxicle_kwin");
+    msg << QStringLiteral("poxicle");   // the effect's plugin id (poxicle.so)
     QDBusConnection::sessionBus().send(msg);
 
     setNeedsSave(false);

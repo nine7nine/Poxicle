@@ -278,9 +278,14 @@
 </thead>
 <tbody>
 <tr>
-<td> <code>poxicle_kwin</code> </td>
-<td> the effect </td>
+<td> <code>poxicle</code> </td>
+<td> the loader plugin KWin loads </td>
 <td> <code>kwin/effects/plugins</code> </td>
+</tr>
+<tr>
+<td> <code>poxicle-kwin-effect</code> </td>
+<td> the effect itself, installed as <code>poxicle-kwin-effect-&lt;stamp&gt;.so</code> + symlink </td>
+<td> <code>/usr/lib/poxicle</code> </td>
 </tr>
 <tr>
 <td> <code>kwin_poxicle_config</code> </td>
@@ -309,7 +314,7 @@
 </ul>
 
 
-<p>The installed footprint is <code>/usr/bin/poxicle-config</code>, <code>/usr/lib/qt6/plugins/kwin/effects/{plugins/poxicle_kwin.so, configs/kwin_poxicle_config.so}</code>, and the binding artifacts above. Neither compositor effect hot-reloads recompiled code: applying new effect, engine, or extension code requires a real session restart (log out / log back in on Wayland), though palette and rule edits from the configurator apply live via the KWin reconfigure / the GNOME file monitor.</p>
+<p>The installed footprint is <code>/usr/bin/poxicle-config</code>, <code>/usr/lib/qt6/plugins/kwin/effects/{plugins/poxicle.so, configs/kwin_poxicle_config.so}</code>, <code>/usr/lib/poxicle/poxicle-kwin-effect*.so</code>, and the binding artifacts above. New KWin effect and engine code goes live without logging out: the installer runs <code>kwin/reload.sh</code>, and the loader plugin opens the newest installed effect library (see <a href="kwin-effect.gen.html">The KWin Effect</a>). Only a KWin upgrade needs a re-login. The GNOME extension needs a real session restart (log out / log back in on Wayland) for new code. In both cases palette and rule edits from the configurator apply live via the KWin reconfigure / the GNOME file monitor.</p>
 
 <h2 id="6-the-demos">6. The demos</h2>
 

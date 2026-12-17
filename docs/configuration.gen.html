@@ -498,7 +498,7 @@ atk | rel | relMode | tAtk | tRel | tRelMode | palette
 
 <p>On first run, if <code>poxicle.conf</code> is absent, the configurator performs a <strong>one-time migration</strong>: it copies every key from the legacy KDE location <code>~/.config/kwinrc [Effect-poxicle_kwin]</code> into the new neutral file, preserving the exact packed formats so existing setups carry over unchanged.</p>
 
-<p>After a save, the two renderers pick up changes differently. The configurator pings KWin over D-Bus (<code>reconfigureEffect("poxicle_kwin")</code>) so the <a href="kwin-effect.gen.html">effect</a> re-reads the file live; the <a href="gnome-extension.gen.html">GNOME extension</a> instead watches the file with a <code>Gio.FileMonitor</code> and re-applies on every change. Either way the running ring updates without a restart.</p>
+<p>After a save, the two renderers pick up changes differently. The configurator pings KWin over D-Bus (<code>reconfigureEffect("poxicle")</code>) so the <a href="kwin-effect.gen.html">effect</a> re-reads the file live; the <a href="gnome-extension.gen.html">GNOME extension</a> instead watches the file with a <code>Gio.FileMonitor</code> and re-applies on every change. Either way the running ring updates without a restart.</p>
 
 <h2 id="10-design-rules">10. Design rules</h2>
 

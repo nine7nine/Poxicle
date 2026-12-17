@@ -177,7 +177,7 @@ These reproduce the configurator's translucent "App-Glass" look. Firewalling the
 
 On first run, if `poxicle.conf` is absent, the configurator performs a **one-time migration**: it copies every key from the legacy KDE location `~/.config/kwinrc [Effect-poxicle_kwin]` into the new neutral file, preserving the exact packed formats so existing setups carry over unchanged.
 
-After a save, the two renderers pick up changes differently. The configurator pings KWin over D-Bus (`reconfigureEffect("poxicle_kwin")`) so the [effect](kwin-effect.gen.html) re-reads the file live; the [GNOME extension](gnome-extension.gen.html) instead watches the file with a `Gio.FileMonitor` and re-applies on every change. Either way the running ring updates without a restart.
+After a save, the two renderers pick up changes differently. The configurator pings KWin over D-Bus (`reconfigureEffect("poxicle")`) so the [effect](kwin-effect.gen.html) re-reads the file live; the [GNOME extension](gnome-extension.gen.html) instead watches the file with a `Gio.FileMonitor` and re-applies on every change. Either way the running ring updates without a restart.
 
 ## 10. Design rules
 

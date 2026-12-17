@@ -1031,7 +1031,15 @@ void PoxicleEffect::reconfigure(ReconfigureFlags)
     KWin::effects->addRepaintFull();
 }
 
-KWIN_EFFECT_FACTORY_SUPPORTED(PoxicleEffect, "metadata.json",
-                              return KWin::effects->isOpenGLCompositing();)
+// Entry points for the loader plugin (poxicleloader.cpp), which dlopen()s this
+// library afresh on every effect load so a reinstall runs without a re-login.
+// The ABI string lets it refuse a build made for a different KWin.
+extern "C" Q_DECL_EXPORT const char *poxicle_kwin_abi()
+{
+    return KWIN_PLUGIN_VERSION_STRING;
+}
 
-#include "poxicleeffect.moc"
+extern "C" Q_DECL_EXPORT KWin::Effect *poxicle_kwin_create()
+{
+    return new PoxicleEffect();
+}

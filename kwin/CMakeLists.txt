@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.21)   # file(COPY_FILE) in the effect install step
 project(poxicle-kwin LANGUAGES C CXX)
 
 # Wayland-only KWin (Plasma 6) binary OpenGL effect that draws poxicle edge
@@ -42,22 +42,44 @@ find_package(KWin REQUIRED)
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
-kcoreaddons_add_plugin(poxicle_kwin
-    INSTALL_NAMESPACE "kwin/effects/plugins"
-    SOURCES
-        src/poxicleeffect.cpp
-        src/poxconfig.cpp
-        # poxicle's reusable simulation core + GLES renderer, compiled straight in
-        # from the engine in this same repo (../src) — no poxicle-wl, no Wayland/EGL
-        # backend, since KWin owns the surface + GL context.
-        ../src/poxicle.c
-        ../src/poxicle-gl.c)
+# The effect is split in two so a reinstall can run in the LIVE session:
+#
+#  - poxicle (plugin id "poxicle"): a tiny, stable loader — the plugin KWin
+#    loads. KWin never unloads a plugin's library, so whatever it loaded at login
+#    is what every later reload would run.
+#  - poxicle-kwin-effect: the effect itself, installed as a NEW file per install
+#    (poxicle-kwin-effect-<stamp>.so) behind a fixed symlink. The loader dlopen()s
+#    the symlink's target on every effect load, so unloadEffect + loadEffect
+#    picks up freshly installed code. See src/poxicleloader.cpp.
+set(POX_IMPL_DIR "${KDE_INSTALL_FULL_LIBDIR}/poxicle")
+set(POX_IMPL_LINK "${POX_IMPL_DIR}/poxicle-kwin-effect.so")
 
-target_include_directories(poxicle_kwin PRIVATE
+kcoreaddons_add_plugin(poxicle
+    INSTALL_NAMESPACE "kwin/effects/plugins"
+    SOURCES src/poxicleloader.cpp)
+
+target_compile_definitions(poxicle PRIVATE POX_IMPL_LINK="${POX_IMPL_LINK}")
+target_link_libraries(poxicle PRIVATE
+    Qt6::Core
+    KF6::CoreAddons
+    KWin::kwin
+    ${CMAKE_DL_LIBS})
+
+add_library(poxicle-kwin-effect MODULE
+    src/poxicleeffect.cpp
+    src/poxconfig.cpp
+    # poxicle's reusable simulation core + GLES renderer, compiled straight in
+    # from the engine in this same repo (../src) — no poxicle-wl, no Wayland/EGL
+    # backend, since KWin owns the surface + GL context.
+    ../src/poxicle.c
+    ../src/poxicle-gl.c)
+set_target_properties(poxicle-kwin-effect PROPERTIES PREFIX "")
+
+target_include_directories(poxicle-kwin-effect PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../include
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
-target_link_libraries(poxicle_kwin PRIVATE
+target_link_libraries(poxicle-kwin-effect PRIVATE
     Qt6::Core
     Qt6::Gui
     Qt6::DBus              # org.ninez.PoxicleBridge external-source channel
@@ -66,6 +88,12 @@ target_link_libraries(poxicle_kwin PRIVATE
     KWin::kwin
     epoxy::epoxy
     PkgConfig::PC_GLESV2)
+
+# Install the effect under a never-before-used name and repoint the symlink at
+# it (cmake/install-effect.cmake explains why).
+install(CODE "set(POX_EFFECT_FILE \"$<TARGET_FILE:poxicle-kwin-effect>\")
+              set(POX_IMPL_DIR \"${POX_IMPL_DIR}\")")
+install(SCRIPT cmake/install-effect.cmake)
 
 # The "Configure…" KCM — a binary KCModule loaded from kwin/effects/configs/,
 # declared by the effect's metadata X-KDE-ConfigModule. Reads/writes the same

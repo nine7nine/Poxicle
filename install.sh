@@ -112,7 +112,7 @@ if $HAVE_KWIN; then
     if cmake -S kwin -B kwin/build-install -DCMAKE_INSTALL_PREFIX=/usr \
             -DKDE_INSTALL_PLUGINDIR=lib/qt6/plugins >"$LOGDIR/kwin-setup.log" 2>&1 \
        && cmake --build kwin/build-install >"$LOGDIR/kwin-build.log" 2>&1; then
-        so="kwin/build-install/bin/kwin/effects/plugins/poxicle_kwin.so"
+        so="kwin/build-install/bin/kwin/effects/plugins/poxicle.so"
         baked=$(strings -a "$so" 2>/dev/null | grep -o 'EffectPluginFactory[0-9][0-9.]*' | head -1 | sed 's/EffectPluginFactory//')
         if [ -n "$baked" ] && [ -n "$kwin_ver" ] && [ "$baked" != "$kwin_ver" ]; then
             # Should never happen with a clean build, but never install a dud.
@@ -120,25 +120,28 @@ if $HAVE_KWIN; then
         else
             say "[kwin] installing effect + KCM to /usr (sudo)"
             if sudo cmake --install kwin/build-install >"$LOGDIR/kwin-install.log" 2>&1; then
-                # Drop stale copies from the earlier wrong plugin path (pre-fix installs).
-                sudo rm -f /usr/lib/qt/plugins/kwin/effects/plugins/poxicle_kwin.so \
+                # Drop the old single-library plugin (id "poxicle_kwin", now the
+                # loader "poxicle" + effect library) and stale copies from the
+                # earlier wrong plugin path (pre-fix installs). A copy KWin has
+                # loaded stays mapped; removing its file is harmless.
+                sudo rm -f /usr/lib/qt6/plugins/kwin/effects/plugins/poxicle_kwin.so \
+                           /usr/lib/qt/plugins/kwin/effects/plugins/poxicle_kwin.so \
                            /usr/lib/qt/plugins/kwin/effects/configs/kwin_poxicle_config.so 2>/dev/null || true
                 kbuildsycoca6 >/dev/null 2>&1 || true
                 INSTALLED+=("KWin effect + Configure KCM (KWin $baked)")
-                kwriteconfig6 --file kwinrc --group Plugins --key poxicle_kwinEnabled true 2>/dev/null || true
-                # Live-load if a KWin session is up. Safe: after a KWin update the
-                # old build was already refused, so there's nothing to hot-swap.
+                # Reload it in the running session — the new code runs now, no
+                # logout (the loader plugin opens the newest installed effect
+                # library on every load; see kwin/src/poxicleloader.cpp).
                 if qdbus org.kde.KWin /KWin >/dev/null 2>&1; then
-                    # unload first: a plain loadEffect won't hot-swap the .so of an
-                    # already-loaded effect, so a reinstall's new code wouldn't take.
-                    qdbus org.kde.KWin /Effects org.kde.kwin.Effects.unloadEffect poxicle_kwin >/dev/null 2>&1 || true
-                    qdbus org.kde.KWin /KWin reconfigure >/dev/null 2>&1 || true
-                    qdbus org.kde.KWin /Effects org.kde.kwin.Effects.loadEffect poxicle_kwin >/dev/null 2>&1 || true
-                    if [ "$(qdbus org.kde.KWin /Effects org.kde.kwin.Effects.isEffectLoaded poxicle_kwin 2>/dev/null)" = "true" ]; then
-                        say "[kwin] effect loaded live ✓"
+                    if kwin/reload.sh >"$LOGDIR/kwin-reload.log" 2>&1; then
+                        say "[kwin] $(tail -1 "$LOGDIR/kwin-reload.log")"
                     else
-                        warn "[kwin] installed but not live-loaded — log out/in to load it."
+                        NEED_RELOGIN=1
+                        warn "[kwin] installed but not reloaded live — $(tail -1 "$LOGDIR/kwin-reload.log")"
                     fi
+                else
+                    kwriteconfig6 --file kwinrc --group Plugins --key poxicleEnabled true 2>/dev/null || true
+                    kwriteconfig6 --file kwinrc --group Plugins --key poxicle_kwinEnabled --delete 2>/dev/null || true
                 fi
             else
                 FAILED+=("KWin effect (sudo install) — see $LOGDIR/kwin-install.log")
@@ -199,11 +202,12 @@ for x in "${FAILED[@]:-}";    do [ -n "$x" ] && printf '   \033[31m✗ FAILED:\0
 
 cat <<EOF
 
->> The KWin effect and GNOME extension do NOT hot-reload their code on Wayland.
-   The KWin effect is live-loaded above when possible; otherwise log out/in.
-   The GNOME extension always needs a re-login to pick up new code.
+>> The KWin effect reloads live (kwin/reload.sh, run above) — only a KWin
+   upgrade needs a re-login. The GNOME extension always needs a re-login to
+   pick up new code.
    Palette/rule changes from poxicle-config apply live either way.
 >> Logs for this run: $LOGDIR
 EOF
+[ "${NEED_RELOGIN:-0}" = 1 ] && printf '\n\033[33m>> The KWin effect did not reload live (a KWin upgrade?) — log out and back in.\033[0m\n'
 
 [ "${#FAILED[@]}" -eq 0 ]

@@ -27,7 +27,7 @@ cmake --build build-install
 
 # Fail loudly if the built plugin's IID doesn't match the running KWin, instead
 # of installing a plugin the compositor will quietly ignore.
-built_so="build-install/bin/kwin/effects/plugins/poxicle_kwin.so"
+built_so="build-install/bin/kwin/effects/plugins/poxicle.so"
 baked_ver=$(strings -a "$built_so" | grep -o 'EffectPluginFactory[0-9][0-9.]*' | head -1 | sed 's/EffectPluginFactory//')
 kwin_ver=$(kwin_wayland --version 2>/dev/null | grep -o '[0-9][0-9.]*')
 if [ -n "$baked_ver" ] && [ -n "$kwin_ver" ] && [ "$baked_ver" != "$kwin_ver" ]; then
@@ -41,25 +41,25 @@ echo ">> installing to /usr/$PLUGINDIR (sudo)..."
 sudo cmake --install build-install
 
 # Remove copies from the earlier wrong path (pre-fix installs landed here).
-sudo rm -f /usr/lib/qt/plugins/kwin/effects/plugins/poxicle_kwin.so \
+sudo rm -f /usr/lib/qt6/plugins/kwin/effects/plugins/poxicle_kwin.so \
+           /usr/lib/qt/plugins/kwin/effects/plugins/poxicle_kwin.so \
            /usr/lib/qt/plugins/kwin/effects/configs/kwin_poxicle_config.so 2>/dev/null || true
 
 # Refresh KDE's plugin/service cache so System Settings lists the new effect.
 kbuildsycoca6 >/dev/null 2>&1 || true
 
+# Load the new code in the running session (no logout; see reload.sh).
+./reload.sh || true
+
 cat <<'EOF'
 
 >> installed:
-     /usr/lib/qt6/plugins/kwin/effects/plugins/poxicle_kwin.so
+     /usr/lib/qt6/plugins/kwin/effects/plugins/poxicle.so   (loader KWin loads)
+     /usr/lib/poxicle/poxicle-kwin-effect-<stamp>.so        (the effect, + symlink)
      /usr/lib/qt6/plugins/kwin/effects/configs/kwin_poxicle_config.so
 
->> enable it:
-     kwriteconfig6 --file kwinrc --group Plugins --key poxicle_kwinEnabled true
-     qdbus org.kde.KWin /KWin reconfigure
+>> reload after any reinstall (no logout):  ./reload.sh
 
->> It should now appear in System Settings -> Desktop Effects as "Poxicle
->> Particles" (with a Configure button). If the LIST doesn't refresh, log out and
->> back in — but the effect still loads/runs from the enable + reconfigure above.
-
->> to remove later: delete the two .so files above and disable the plugin.
+>> to remove later: delete the files above (and /usr/lib/poxicle) and disable
+   the plugin: kwriteconfig6 --file kwinrc --group Plugins --key poxicleEnabled false
 EOF

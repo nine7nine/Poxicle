@@ -470,7 +470,7 @@ void pox_io_reconfigure(void)
     return;
   g_dbus_connection_call_sync(
     bus, "org.kde.KWin", "/Effects", "org.kde.kwin.Effects",
-    "reconfigureEffect", g_variant_new("(s)", "poxicle_kwin"),
+    "reconfigureEffect", g_variant_new("(s)", "poxicle"),   /* the KWin plugin id */
     NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL);
   g_object_unref(bus);
 }
