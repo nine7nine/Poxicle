@@ -420,6 +420,67 @@ poxicle_engine_apply_panel_config(PoxicleEngine *self)
 }
 
 /**
+ * poxicle_engine_start:
+ * @self: a #PoxicleEngine
+ *
+ * Restart the applied look from the beginning: anything in flight is dropped and
+ * the first pass begins after a short lead-in, from the top, fading in. Call it
+ * when the ring comes back on screen after being hidden, so it never resumes
+ * part-way through an animation. (Applying a look does this already.)
+ */
+void
+poxicle_engine_start(PoxicleEngine *self)
+{
+  g_return_if_fail(POXICLE_IS_ENGINE(self));
+  pox_engine_start(self->engine);
+}
+
+/**
+ * poxicle_engine_finish:
+ * @self: a #PoxicleEngine
+ * @max_seconds: upper bound on the wind-down, or <= 0 to let it run its course
+ *
+ * Wind the animation down where it is: nothing new starts, and what is in flight
+ * plays out — a pass with a real end runs to it, looping kinds keep moving as they
+ * fade — until poxicle_engine_is_active() turns %FALSE. Used when focus leaves a
+ * window: its ring finishes there instead of being cut off.
+ */
+void
+poxicle_engine_finish(PoxicleEngine *self, double max_seconds)
+{
+  g_return_if_fail(POXICLE_IS_ENGINE(self));
+  pox_engine_finish(self->engine, max_seconds);
+}
+
+/**
+ * poxicle_engine_resume:
+ * @self: a #PoxicleEngine
+ *
+ * Cancel an unfinished wind-down (focus came straight back): the animation
+ * carries on from where it is, fading back up, rather than restarting.
+ */
+void
+poxicle_engine_resume(PoxicleEngine *self)
+{
+  g_return_if_fail(POXICLE_IS_ENGINE(self));
+  pox_engine_resume(self->engine);
+}
+
+/**
+ * poxicle_engine_is_active:
+ * @self: a #PoxicleEngine
+ *
+ * Returns: %TRUE while anything is still animating (or waiting to start); %FALSE
+ *   once a wind-down has fully finished or nothing is configured.
+ */
+gboolean
+poxicle_engine_is_active(PoxicleEngine *self)
+{
+  g_return_val_if_fail(POXICLE_IS_ENGINE(self), FALSE);
+  return pox_engine_active(self->engine) != 0;
+}
+
+/**
  * poxicle_engine_tick:
  * @self: a #PoxicleEngine
  * @dt: seconds elapsed since the previous tick

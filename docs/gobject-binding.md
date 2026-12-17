@@ -38,10 +38,14 @@ The build produces a shared library `libpoxicle-gobject` plus a `Poxicle-1.0.typ
 | `poxicle_engine_set_corner_radius(top, bottom)` | `pox_engine_set_corner_radius` |
 | `poxicle_engine_set_seed(seed)` | `pox_engine_set_seed` |
 | `poxicle_engine_set_edge_mask(top, right, bottom, left)` | `pox_engine_set_edge_mask` |
+| `poxicle_engine_start()` | `pox_engine_start` |
+| `poxicle_engine_finish(max_seconds)` | `pox_engine_finish` |
+| `poxicle_engine_resume()` | `pox_engine_resume` |
+| `poxicle_engine_is_active()` | `pox_engine_active` |
 | `poxicle_engine_set_preset(name, reverse)` | `pox_preset_tunables` + `pox_engine_set_kind` |
 | `poxicle_engine_set_palette(palette_id)` | `pox_engine_set_palette` |
 
-`set_preset` is the convenience the [configurator](configuration.gen.html) presets map onto: it copies a named preset's seed tunables, falls back to defaults for an unknown name, and applies the matching emission kind in one call. The corner-radius, seed, and edge-mask methods carry the same semantics as the core — `top` for the top corners (KDE), `bottom` for all four (GNOME); a per-object seed so independent rings don't lockstep; an edge mask for surfaces docked to a screen border.
+`set_preset` is the convenience the [configurator](configuration.gen.html) presets map onto: it copies a named preset's seed tunables, falls back to defaults for an unknown name, and applies the matching emission kind in one call. The corner-radius, seed, and edge-mask methods carry the same semantics as the core — `top` for the top corners (KDE), `bottom` for all four (GNOME); a per-object seed so independent rings don't lockstep; an edge mask for surfaces docked to a screen border. `start` / `finish` / `resume` / `is_active` are the core's [clean start and wind-down](simulation-core.gen.html#7-per-engine-clocks-and-idle-parking) controls. The GNOME extension uses them so a focus ring finishes on the window it started on.
 
 ## 3. Two tick outputs: instances and vertices
 

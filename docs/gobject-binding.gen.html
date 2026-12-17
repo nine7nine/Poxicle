@@ -183,6 +183,22 @@ const engine = new Pox.Engine();
 <td> <code>pox_engine_set_edge_mask</code> </td>
 </tr>
 <tr>
+<td> <code>poxicle_engine_start()</code> </td>
+<td> <code>pox_engine_start</code> </td>
+</tr>
+<tr>
+<td> <code>poxicle_engine_finish(max_seconds)</code> </td>
+<td> <code>pox_engine_finish</code> </td>
+</tr>
+<tr>
+<td> <code>poxicle_engine_resume()</code> </td>
+<td> <code>pox_engine_resume</code> </td>
+</tr>
+<tr>
+<td> <code>poxicle_engine_is_active()</code> </td>
+<td> <code>pox_engine_active</code> </td>
+</tr>
+<tr>
 <td> <code>poxicle_engine_set_preset(name, reverse)</code> </td>
 <td> <code>pox_preset_tunables</code> + <code>pox_engine_set_kind</code> </td>
 </tr>
@@ -194,7 +210,7 @@ const engine = new Pox.Engine();
 </table>
 
 
-<p><code>set_preset</code> is the convenience the <a href="configuration.gen.html">configurator</a> presets map onto: it copies a named preset&rsquo;s seed tunables, falls back to defaults for an unknown name, and applies the matching emission kind in one call. The corner-radius, seed, and edge-mask methods carry the same semantics as the core — <code>top</code> for the top corners (KDE), <code>bottom</code> for all four (GNOME); a per-object seed so independent rings don&rsquo;t lockstep; an edge mask for surfaces docked to a screen border.</p>
+<p><code>set_preset</code> is the convenience the <a href="configuration.gen.html">configurator</a> presets map onto: it copies a named preset&rsquo;s seed tunables, falls back to defaults for an unknown name, and applies the matching emission kind in one call. The corner-radius, seed, and edge-mask methods carry the same semantics as the core — <code>top</code> for the top corners (KDE), <code>bottom</code> for all four (GNOME); a per-object seed so independent rings don&rsquo;t lockstep; an edge mask for surfaces docked to a screen border. <code>start</code> / <code>finish</code> / <code>resume</code> / <code>is_active</code> are the core&rsquo;s <a href="simulation-core.gen.html#7-per-engine-clocks-and-idle-parking">clean start and wind-down</a> controls. The GNOME extension uses them so a focus ring finishes on the window it started on.</p>
 
 <h2 id="3-two-tick-outputs-instances-and-vertices">3. Two tick outputs: instances and vertices</h2>
 

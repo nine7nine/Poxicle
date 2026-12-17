@@ -122,21 +122,33 @@ class PoxicleParticleActor extends Clutter.Actor {
     }
 });
 
+// A config reload replaces the focus ring with the new look. The old ring still
+// fades out (never cuts), just faster than a focus change — which lets the old
+// window's ring play its whole pass out. Mirrors the KWin effect.
+const RECONFIG_FADE_S = 0.3;
+
 const nVertsOf = bytes => (bytes.get_size() / VERT_STRIDE) | 0;
 const isNormal = win =>
     !!win && win.get_window_type() === Meta.WindowType.NORMAL;
+// Is the window showing right now? A ring on a window that isn't pauses (and
+// restarts cleanly when it's back) or, if it was winding down anyway, is dropped.
+const onScreen = win =>
+    !win.minimized && !win.is_fullscreen() &&
+    win.located_on_workspace(global.workspace_manager.get_active_workspace());
 
 export default class PoxicleExtension extends Extension {
     enable() {
         // --- ambient self-sim (focused window) ---
-        this._win = null;
-        this._winSignals = [];
+        // One ring (engine + GPU actor) per window it draws on. The live ring rides
+        // the focused window; when focus moves it winds down in place
+        // (engine.finish) and keeps drawing on the window it started on until its
+        // pass has played out, while the newly focused window gets a fresh ring
+        // that starts cleanly from the top. Parity with the KWin effect.
+        this._ring = null;     // {win, engine, actor, signals, revivable, restart}
+        this._fading = [];     // rings winding down on their own window
         // Give every locally-simulated engine its own phase/RNG so independent
         // objects don't animate in lockstep (parity with the KWin effect).
         this._seedSeq = 0;
-        this._engine = new Pox.Engine();
-        this._engine.set_seed(++this._seedSeq);
-        this._area = new PoxicleParticleActor();
 
         // --- desktop panel ring (GNOME top bar) — parity with the KWin Panel target ---
         // Its own engine on its own clock; interior-facing edges only; sharp corners.
@@ -148,7 +160,7 @@ export default class PoxicleExtension extends Extension {
 
         this._display = global.display;
         this._focusId = this._display.connect('notify::focus-window',
-            () => this._retarget());
+            () => this._onFocus());
 
         // Live-reload when poxicle-config saves the neutral config file.
         this._readGrace();
@@ -156,7 +168,7 @@ export default class PoxicleExtension extends Extension {
             .monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, null);
         this._cfgMonitor.connect('changed', () => {
             this._readGrace();
-            this._retarget();
+            this._reloadFocus();
             this._retargetPanel();
         });
 
@@ -165,7 +177,7 @@ export default class PoxicleExtension extends Extension {
         this._panelSignals.push([Main.layoutManager,
             Main.layoutManager.connect('monitors-changed', () => this._retargetPanel())]);
 
-        this._retarget();
+        this._onFocus();
         this._retargetPanel();
 
         // --- bridge receiver (producer streams) ---
@@ -205,10 +217,12 @@ export default class PoxicleExtension extends Extension {
         }
         this._cfgMonitor?.cancel();
         this._cfgMonitor = null;
-        this._untrack();
-        this._area?.destroy();
-        this._area = null;
-        this._engine = null;
+        for (const r of [this._ring, ...this._fading ?? []]) {
+            if (r)
+                this._destroyRing(r);
+        }
+        this._ring = null;
+        this._fading = null;
 
         for (const [obj, id] of this._panelSignals ?? [])
             obj.disconnect(id);
@@ -236,50 +250,119 @@ export default class PoxicleExtension extends Extension {
         this._graceMs = Math.max(0, Math.min(2000, ms));
     }
 
-    // ---- ambient self-sim: active-window tracking ----
+    // ---- ambient self-sim: focus ring lifecycle ----
 
-    _untrack() {
-        for (const [obj, id] of this._winSignals)
-            obj.disconnect(id);
-        this._winSignals = [];
-        const parent = this._area?.get_parent();
-        if (parent)
-            parent.remove_child(this._area);
-        this._win = null;
+    _onFocus() {
+        const win = this._display?.focus_window;
+        const next = isNormal(win) ? win : null;
+        if ((this._ring?.win ?? null) === next)
+            return;   // same window refocused — nothing to restart
+        // The old ring's animation finishes on the window it started on; the new
+        // window's starts cleanly from the top. Nothing fires on focus itself.
+        // A streaming window (e.g. Chiguiro) still gets the ring on TOP of its own
+        // streamed particles — parity with the KWin effect.
+        const old = this._ring;
+        this._ring = null;
+        this._retire(old, 0, true);
+        this._startRing(next);
     }
 
-    _retarget() {
-        this._untrack();
+    // Config changed: bring the new look in fresh; the old rings fade out quickly
+    // and can't be revived (their look is stale).
+    _reloadFocus() {
+        for (const f of this._fading) {
+            f.revivable = false;
+            f.engine.finish(RECONFIG_FADE_S);
+        }
+        const old = this._ring;
+        this._ring = null;
+        this._retire(old, RECONFIG_FADE_S, false);
         const win = this._display?.focus_window;
-        if (!isNormal(win))
-            return;
-        // A streaming window (e.g. Chiguiro) still gets the focus-following overlay
-        // on TOP of its own streamed particles — parity with the KWin effect, which
-        // draws the active-window overlay additively over an ExtStream. We do NOT
-        // skip it here just because the window has a stream.
+        this._startRing(isNormal(win) ? win : null);
+    }
 
+    _startRing(win) {
+        if (!win)
+            return;
+        // Focus came straight back before this window's old ring finished: pick
+        // it back up where it is rather than stack a second animation on it.
+        const i = this._fading.findIndex(f => f.win === win && f.revivable);
+        if (i >= 0) {
+            const [r] = this._fading.splice(i, 1);
+            r.engine.resume();
+            this._ring = r;
+            return;
+        }
+
+        const engine = new Pox.Engine();
+        engine.set_seed(++this._seedSeq);   // own clock + own start lead-in
         // Resolve + apply the whole look (preset, its stored parameter edits, the
         // per-app override columns, palette, reverse) in the engine — parity with
-        // the KWin effect. false => this window draws nothing.
-        if (!this._engine.apply_config(win.get_wm_class()))
+        // the KWin effect. false => this window draws nothing. Applying arms the
+        // engine: its first pass starts from the top after a short lead-in.
+        if (!engine.apply_config(win.get_wm_class()))
             return;
 
-        this._win = win;
+        const r = {win, engine, actor: new PoxicleParticleActor(), signals: [],
+                   revivable: true, restart: false};
         for (const sig of ['position-changed', 'size-changed'])
-            this._winSignals.push([win, win.connect(sig, () => this._place())]);
-        this._winSignals.push([win, win.connect('unmanaged', () => this._untrack())]);
-
-        global.window_group.add_child(this._area);
-        this._place();
+            r.signals.push(win.connect(sig, () => this._placeRing(r)));
+        r.signals.push(win.connect('unmanaged', () => this._dropRing(r)));
+        global.window_group.add_child(r.actor);
+        this._placeRing(r);
+        this._ring = r;
     }
 
-    _place() {
-        if (!this._win || !this._area)
+    // Wind a ring down in place (maxSeconds > 0 caps it). A ring whose window
+    // isn't showing has nothing to finish, so it goes straight away.
+    _retire(r, maxSeconds, revivable) {
+        if (!r)
             return;
-        const r = this._win.get_frame_rect();   // frame-local origin == engine origin
-        this._area.set_position(r.x, r.y);
-        this._area.set_size(r.width, r.height);
-        this._engine.set_surface(r.width, r.height, 1);
+        if (r.restart || !onScreen(r.win)) {
+            this._destroyRing(r);
+            return;
+        }
+        r.engine.finish(maxSeconds);
+        r.revivable = revivable;
+        this._fading.push(r);
+    }
+
+    _dropRing(r) {
+        if (this._ring === r)
+            this._ring = null;
+        this._fading = this._fading.filter(f => f !== r);
+        this._destroyRing(r);
+    }
+
+    _destroyRing(r) {
+        for (const id of r.signals)
+            r.win.disconnect(id);
+        r.signals = [];
+        r.actor.destroy();
+    }
+
+    _placeRing(r) {
+        const rect = r.win.get_frame_rect();   // frame-local origin == engine origin
+        r.actor.set_position(rect.x, rect.y);
+        r.actor.set_size(rect.width, rect.height);
+        r.engine.set_surface(rect.width, rect.height, 1);
+    }
+
+    // Keep a ring directly above its own window actor, so windows stacked over
+    // it (e.g. the newly focused one, over a ring still finishing beneath it)
+    // occlude its particles — parity with the KWin effect's per-window paint.
+    _stackRing(r) {
+        const wa = r.win.get_compositor_private();
+        const parent = wa?.get_parent();
+        if (parent && parent === r.actor.get_parent() && wa.get_next_sibling() !== r.actor)
+            parent.set_child_above_sibling(r.actor, wa);
+    }
+
+    // Advance one ring a frame and hand its particles to the GPU actor.
+    _drawRing(r) {
+        this._stackRing(r);
+        const bytes = r.engine.tick_vertices(TICK_MS / 1000);
+        r.actor.setVertices(bytes, nVertsOf(bytes));
     }
 
     // ---- desktop panel ring (GNOME top bar) ----
@@ -338,6 +421,7 @@ export default class PoxicleExtension extends Extension {
         if (!pb || !pb.visible) {
             if (this._panelArea.visible)
                 this._panelArea.hide();
+            this._panelRestart = true;
             return;
         }
         const a = pb.get_allocation_box();
@@ -354,6 +438,11 @@ export default class PoxicleExtension extends Extension {
         }
         if (!this._panelArea.visible)
             this._panelArea.show();
+        if (this._panelRestart) {
+            // Back from hidden: start from the top of a pass, not mid-animation.
+            this._panelEngine.start();
+            this._panelRestart = false;
+        }
         const bytes = this._panelEngine.tick_vertices(TICK_MS / 1000);
         this._panelArea.setVertices(bytes, nVertsOf(bytes));
     }
@@ -421,10 +510,10 @@ export default class PoxicleExtension extends Extension {
         s.actor.destroy();
         s.engine.detach_stream();
         this._streams.delete(pid);
-        // Refresh the focus overlay's target/placement now the stream is gone (the
-        // overlay tracks focus independently, so this is just a defensive re-aim).
+        // Refresh the focus ring's target now the stream is gone (the ring tracks
+        // focus independently, so this is just a defensive re-aim).
         if (retarget)
-            this._retarget();
+            this._onFocus();
     }
 
     // Bind the stream to the first eligible window with a matching pid. The window
@@ -458,22 +547,40 @@ export default class PoxicleExtension extends Extension {
     // ---- frame loop ----
 
     _tick() {
-        // Ambient self-sim for the focused (non-streaming) window. A fullscreen
-        // window gets no ring (it would draw over edge-to-edge content) — gated
-        // per-tick so it tracks the state live, mirroring the KWin effect's
-        // visible() check. The toggle needs no signal: this runs every frame.
-        if (this._win && this._engine && this._area?.get_parent()) {
-            if (this._win.is_fullscreen()) {
-                if (this._area.visible)
-                    this._area.hide();
+        // Focus ring. A window that isn't showing — fullscreen (the ring would
+        // draw over edge-to-edge content), minimized, on another workspace — gets
+        // no ring and its sim pauses; when it's back the ring restarts from the
+        // top of a pass rather than popping in mid-animation. Gated per-tick so
+        // it tracks the state live, mirroring the KWin effect's offscreen().
+        const r = this._ring;
+        if (r) {
+            if (!onScreen(r.win)) {
+                if (r.actor.visible)
+                    r.actor.hide();
+                r.restart = true;
             } else {
-                if (!this._area.visible) {
-                    this._area.show();
-                    this._place();
+                if (!r.actor.visible) {
+                    r.actor.show();
+                    this._placeRing(r);
                 }
-                const bytes = this._engine.tick_vertices(TICK_MS / 1000);
-                this._area.setVertices(bytes, nVertsOf(bytes));
+                if (r.restart) {
+                    r.engine.start();
+                    r.restart = false;
+                }
+                this._drawRing(r);
             }
+        }
+
+        // Rings winding down on the window they started on: gone once idle, or as
+        // soon as their window stops showing.
+        for (const f of [...this._fading]) {
+            if (!onScreen(f.win)) {
+                this._dropRing(f);
+                continue;
+            }
+            this._drawRing(f);
+            if (!f.engine.is_active())
+                this._dropRing(f);
         }
 
         // Desktop panel ring (independent engine; geometry polled here).

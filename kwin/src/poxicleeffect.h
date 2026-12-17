@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <QRectF>
@@ -78,7 +79,23 @@ private:
         QRectF     geom;                       // last frameGeometry (logical coords)
         PoxColor   color { -1, -1, -1, -1 };   // per-app particle color; a<0 = none
         bool       isPanel = false;            // a dock: ring only on interior-facing edges
+        bool       restart = false;            // was off screen: restart cleanly when back
         std::vector<PoxInstance> instances;    // this frame's particles, global logical coords
+    };
+
+    // An engine drawn around ONE window. The live focus overlay (m_overlay) rides
+    // the focused window. When focus moves it is wound down (pox_engine_finish) and
+    // parked in m_draining, where it keeps drawing on the window it started on until
+    // its current pass has played out; the newly focused window gets its own engine,
+    // which starts cleanly at the top of a pass. A config reload parks the old
+    // per-app engines there too, so they fade rather than cut.
+    struct Ring {
+        KWin::EffectWindow      *window = nullptr;
+        PoxEngine               *engine = nullptr;
+        QRectF                   geom;             // last frameGeometry (logical coords)
+        bool                     restart = false;  // as WinFx::restart
+        bool                     revivable = true; // refocus may resume it (false: stale config)
+        std::vector<PoxInstance> instances;        // this frame's particles, global logical coords
     };
 
     // One registered external-source stream (producer pid -> shared region). The
@@ -116,8 +133,16 @@ private:
     void applyPanelEdgeMask(KWin::EffectWindow *w, PoxEngine *e) const;
     void maybeAttach(KWin::EffectWindow *w);
     void detach(KWin::EffectWindow *w);
-    void rebuildActiveEngine();                   // (re)create/free the focus overlay engine
-    void pointActiveAt(KWin::EffectWindow *w);    // aim the overlay at a window + re-arm it
+
+    // Focus overlay lifecycle (see Ring).
+    void startOverlay(KWin::EffectWindow *w);     // live overlay on w: resume its draining one, else fresh
+    void retire(Ring ring, double maxSeconds, bool revivable);  // wind a ring down in place
+    void freeRing(Ring &ring);                    // drop a ring now (repaints its band clear)
+    // Off screen this frame: hidden, in a restore hold, drawn under a foreign
+    // transform last frame (m_held), or replaced by a fullscreen effect (Overview…).
+    bool offscreen(KWin::EffectWindow *w, const std::unordered_set<KWin::EffectWindow *> &held) const;
+    // Tick one engine for a window at geometry g into global-coord instances.
+    void tickInto(PoxEngine *e, const QRectF &g, double dt, std::vector<PoxInstance> &out);
 
     void armRestore(KWin::EffectWindow *w);       // start an un-minimize/un-hide hold on w
     bool restoreHeld(KWin::EffectWindow *w) const;// true while w's timed (non-affine) hold runs
@@ -141,13 +166,15 @@ private:
     bool                      m_active = false;
     unsigned                  m_seedSeq = 0;   // per-engine seed source: every engine de-syncs
 
-    // Focus-following "active window" overlay: a single engine drawn on whichever
-    // window currently has focus, ON TOP of that window's own per-app particles
-    // (the two are independent layers). Null engine => no Active rule configured.
+    // Focus-following "active window" overlay: drawn on whichever window has focus,
+    // ON TOP of that window's own per-app particles (independent layers). Null
+    // engine => no Active rule configured, or nothing eligible focused.
     KWin::EffectWindow       *m_activeWindow = nullptr;
-    PoxEngine                *m_activeEngine = nullptr;
     PoxResolved               m_activeResolved;
-    PoxColor                  m_activeColor { -1, -1, -1, -1 };
-    std::vector<PoxInstance>  m_activeInstances;   // overlay particles, global logical coords
-    QRectF                    m_activeGeom;        // active window's last geometry
+    Ring                      m_overlay;     // live overlay on m_activeWindow
+    std::vector<Ring>         m_draining;    // wound-down rings finishing on their own window
+
+    // Windows whose particles paintWindow() declined to draw (foreign transform /
+    // restore hold) since the last sim advance; prePaintScreen consumes it.
+    std::unordered_set<KWin::EffectWindow *> m_held;
 };

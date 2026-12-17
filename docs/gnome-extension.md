@@ -54,7 +54,9 @@ That is a **single draw call per frame** through Cogl's stock position+colour pi
 
 ## 4. The active-window overlay
 
-On enable, the extension connects `global.display`'s `notify::focus-window` to a retarget. `_retarget()` untracks the previous window, then for a normal focused window applies the look with `engine.apply_config(win.get_wm_class())` (which resolves the [neutral config](configuration.gen.html) in C), parents the actor under `global.window_group` as a sibling of window actors, and places it. `_place()` reads `win.get_frame_rect()`, sizes the actor and the engine surface to it, and treats the frame-local origin as the engine origin. The overlay tracks `position-changed` and `size-changed` to re-place, and `unmanaged` to untrack. Corner rounding (GNOME rounds all four corners) is driven by the engine from the config's corner keys.
+On enable, the extension connects `global.display`'s `notify::focus-window` to `_onFocus()`. Each window the overlay lands on gets its own *ring*: an engine plus actor. `_startRing()` seeds a fresh engine and applies the look with `engine.apply_config(win.get_wm_class())`, which resolves the [neutral config](configuration.gen.html) in C. It then parents the actor under `global.window_group` as a sibling of window actors and places it. `_placeRing()` reads `win.get_frame_rect()`, sizes the actor and the engine surface to it, and treats the frame-local origin as the engine origin. A ring tracks `position-changed` and `size-changed` to re-place, and `unmanaged` to drop.
+
+When focus moves, the old ring is not cut: `_retire()` calls `engine.finish(0)` and keeps it in `_fading`, still drawn on its own window (stacked just above that window's actor, so the newly focused window occludes it) until `is_active()` turns false. The newly focused window starts its own ring from the top of a pass. If focus comes straight back, the fading ring is resumed (`engine.resume()`). A config change retires the rings with a 0.3 s cap and starts fresh ones. This matches the [KWin effect](kwin-effect.gen.html). Corner rounding (GNOME rounds all four corners) is driven by the engine from the config's corner keys.
 
 ## 5. The panel ring
 
@@ -78,7 +80,7 @@ On the un-minimize edge the extension arms a suppression window of `UNMINIMIZE_G
 
 The extension does not parse the config itself — it **watches** it. `~/.config/poxicle/poxicle.conf` is monitored with a `Gio.FileMonitor`; on change it re-reads the grace and re-applies both the focus and panel looks. The actual resolution happens in C via `apply_config` / `apply_panel_config`, so GNOME and KWin honour byte-identical edits (see [Configuration & Presets](configuration.gen.html)).
 
-Two more parities with the effect round it out. Each independently-simulated engine is given a unique seed from a monotonic counter (`set_seed`) so the focus ring and the panel ring don't animate in lockstep. And the ambient overlay skips **fullscreen** windows each tick (`win.is_fullscreen()` → hide), since a ring would draw over edge-to-edge content; the panel honours fullscreen implicitly because the shell hides the panel box.
+Two more parities with the effect round it out. Each independently-simulated engine is given a unique seed from a monotonic counter (`set_seed`) so the focus ring and the panel ring don't animate in lockstep. And the focus ring is hidden and paused each tick while its window isn't showing: **fullscreen** (a ring would draw over edge-to-edge content), minimized, or on another workspace. When the window is back, the ring restarts with `engine.start()` instead of resuming mid-animation. The panel honours fullscreen implicitly because the shell hides the panel box, and it restarts cleanly when the box reappears.
 
 ## 9. Design rules
 

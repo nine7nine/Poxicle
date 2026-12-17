@@ -9,7 +9,8 @@
 #include <core/renderbackend.h>   // KWin::OutputFrame (present-time source)
 #include <scene/scene.h>   // KWin::RenderView
 
-#include <algorithm>   // std::min/std::max for the ring-repaint thickness
+#include <algorithm>   // std::min/std::max (ring-repaint thickness), std::any_of
+#include <utility>     // std::exchange
 
 #include <QMatrix4x4>
 #include <QDBusConnection>
@@ -41,6 +42,11 @@ constexpr int kStreamIdleGrace = 4;
 // animationTimeFactor() so it tracks the user's animation-speed setting. This
 // small tail is added on top so the ring never reappears a frame early.
 constexpr int kRestoreTailMs = 60;
+
+// A config reload replaces every ring with the new look. The old rings still go
+// out as a fade (never a cut), just faster than a focus change, which lets the
+// old window's overlay play its whole pass out.
+constexpr double kReconfigureFadeS = 0.3;
 
 // Copy the latest COMPLETE frame from a producer's shared region into `out`,
 // surface-local coords (the caller offsets by the window rect). Returns true only
@@ -76,12 +82,21 @@ bool readStreamFrame(PoxBridgeHeader *h, uint32_t capacity, uint32_t &lastSeq,
 // behind a translucent (glass) window across the window's full area every frame
 // — near-free for the thin ring, expensive for the full rect on a big display.
 // A deep effect (centre burst / spray) grows `t` until the strips meet, falling
-// back to a full-window band; it never under-damages, so no trails. Empty /
-// invisible => no repaint, so an idle tracked window lets KWin sleep.
-void requestRingRepaint(const QRectF &geom, const std::vector<PoxInstance> &insts)
+// back to a full-window band; it never under-damages, so no trails. Empty =>
+// no ring repaint, so an idle tracked window lets KWin sleep — unless `running`:
+// the engine is mid-animation but drew nothing this frame (a start lead-in, a gap
+// between volleys), and still needs frames to reach its next particle. Then a
+// single pixel is enough to keep the frame clock (and so the sim) going.
+void requestRingRepaint(const QRectF &geom, const std::vector<PoxInstance> &insts,
+                        bool running = false)
 {
-    if (insts.empty() || geom.isEmpty())
+    if (geom.isEmpty())
         return;
+    if (insts.empty()) {
+        if (running)
+            KWin::effects->addRepaint(QRectF(geom.x(), geom.y(), 1, 1));
+        return;
+    }
 
     const qreal x0 = geom.x(), y0 = geom.y();
     const qreal x1 = x0 + geom.width(), y1 = y0 + geom.height();
@@ -147,9 +162,10 @@ PoxicleEffect::PoxicleEffect()
     }
 
     // Seed the focus-following overlay against whatever is focused right now.
+    m_activeResolved = m_config.resolveActive();
     KWin::EffectWindow *aw = KWin::effects->activeWindow();
     m_activeWindow = (aw && eligible(aw)) ? aw : nullptr;
-    rebuildActiveEngine();
+    startOverlay(m_activeWindow);
 
     // Expose the external-source bridge on the session bus so producers (e.g.
     // Chiguiro) can register their per-window instance stream. Registration is
@@ -182,8 +198,11 @@ PoxicleEffect::~PoxicleEffect()
             pox_engine_free(entry.second.engine);
     }
     m_windows.clear();
-    if (m_activeEngine)
-        pox_engine_free(m_activeEngine);
+    if (m_overlay.engine)
+        pox_engine_free(m_overlay.engine);
+    for (Ring &r : m_draining)
+        pox_engine_free(r.engine);
+    m_draining.clear();
     if (m_gl)
         pox_gl_free(m_gl);
 }
@@ -488,9 +507,17 @@ void PoxicleEffect::slotWindowAdded(KWin::EffectWindow *w)
 
 void PoxicleEffect::slotWindowClosed(KWin::EffectWindow *w)
 {
-    if (w == m_activeWindow) {
+    if (w == m_activeWindow)
         m_activeWindow = nullptr;
-        m_activeInstances.clear();
+    if (m_overlay.engine && m_overlay.window == w)
+        freeRing(m_overlay);
+    for (auto it = m_draining.begin(); it != m_draining.end();) {
+        if (it->window == w) {
+            freeRing(*it);
+            it = m_draining.erase(it);
+        } else {
+            ++it;
+        }
     }
     if (ExtStream *s = streamFor(w)) {
         // The window is gone; unbind but keep the registration (the producer will
@@ -501,49 +528,105 @@ void PoxicleEffect::slotWindowClosed(KWin::EffectWindow *w)
         s->instances.clear();
     }
     m_restore.erase(w);
+    m_held.erase(w);
     detach(w);
 }
 
-// (Re)create the single focus-following overlay engine from the Active rule, or
-// free it when no Active rule is set. Called at construction and on reconfigure.
-void PoxicleEffect::rebuildActiveEngine()
+// Give w the live focus overlay. If w still has a previous overlay winding down
+// (focus left and came straight back), pick that one back up where it is
+// (pox_engine_resume) rather than stack a second animation on top of it.
+// Otherwise create a fresh engine: set_kind arms it so its first pass starts from
+// the top after a short lead-in, fading in — never part-way through a pass.
+void PoxicleEffect::startOverlay(KWin::EffectWindow *w)
 {
-    if (m_activeEngine) {
-        pox_engine_free(m_activeEngine);
-        m_activeEngine = nullptr;
+    if (!w || !m_activeResolved.enabled)
+        return;
+
+    for (auto it = m_draining.begin(); it != m_draining.end(); ++it) {
+        if (it->window == w && it->revivable) {
+            m_overlay = std::move(*it);
+            m_draining.erase(it);
+            pox_engine_resume(m_overlay.engine);
+            requestRingRepaint(m_overlay.geom, m_overlay.instances, true);
+            return;
+        }
     }
-    m_activeInstances.clear();
 
-    m_activeResolved = m_config.resolveActive();
-    if (!m_activeResolved.enabled)
-        return;   // no active-window poxicle configured
-
-    m_activeEngine = pox_engine_new();
-    pox_engine_set_seed(m_activeEngine, ++m_seedSeq);   // overlay runs on its own clock too
-    m_activeColor = m_activeResolved.color;
-    if (m_activeWindow)
-        pointActiveAt(m_activeWindow);
+    Ring r;
+    r.window = w;
+    r.geom = w->frameGeometry();
+    r.engine = pox_engine_new();
+    pox_engine_set_seed(r.engine, ++m_seedSeq);   // own clock + own start lead-in
+    pox_engine_set_surface(r.engine, int(r.geom.width()), int(r.geom.height()), 1);
+    pox_engine_set_corner_radius(r.engine, m_config.cornerTop(), m_config.cornerBottom());
+    pox_engine_set_tunables(r.engine, &m_activeResolved.tunables);
+    pox_engine_set_kind(r.engine, m_activeResolved.kind,
+                        m_activeResolved.reverse, m_activeResolved.color);
+    applyPalette(r.engine, m_activeResolved);
+    m_overlay = std::move(r);
+    requestRingRepaint(m_overlay.geom, m_overlay.instances, true);   // start the lead-in clock
 }
 
-// Aim the overlay at a window: size it to that window and (re)arm its motion with
-// a focus burst, so the active-window poxicle "lands" on the newly focused window.
-void PoxicleEffect::pointActiveAt(KWin::EffectWindow *w)
+// Wind a ring down where it is: it starts nothing new and plays out what is in
+// flight on the window it started on (maxSeconds > 0 caps that), then is freed
+// once its engine goes idle. A ring whose window isn't on screen has nothing to
+// finish, so it is dropped straight away.
+void PoxicleEffect::retire(Ring ring, double maxSeconds, bool revivable)
 {
-    if (!m_activeEngine || !w)
+    if (!ring.engine)
         return;
-    const QRectF g = w->frameGeometry();
-    m_activeGeom = g;
-    pox_engine_set_surface(m_activeEngine, int(g.width()), int(g.height()), 1);
-    pox_engine_set_corner_radius(m_activeEngine, m_config.cornerTop(), m_config.cornerBottom());
-    pox_engine_set_tunables(m_activeEngine, &m_activeResolved.tunables);
-    pox_engine_set_kind(m_activeEngine, m_activeResolved.kind,
-                        m_activeResolved.reverse, m_activeResolved.color);
-    applyPalette(m_activeEngine, m_activeResolved);
-    const PoxColor c = m_activeColor.a >= 0.0f
-        ? m_activeColor
-        : PoxColor{0.55f, 0.78f, 1.0f, 1.0f};
-    pox_engine_burst(m_activeEngine, 0.0f, c);
-    KWin::effects->addRepaintFull();
+    if (!ring.window || !visible(ring.window) || ring.restart) {
+        freeRing(ring);
+        return;
+    }
+    pox_engine_finish(ring.engine, maxSeconds);
+    ring.revivable = revivable;
+    requestRingRepaint(ring.geom, ring.instances, true);   // keep frames coming
+    m_draining.push_back(std::move(ring));
+}
+
+void PoxicleEffect::freeRing(Ring &ring)
+{
+    // Repaint the band so the ring's last particles are composited away.
+    if (!ring.geom.isEmpty())
+        KWin::effects->addRepaint(
+            ring.geom.adjusted(-kBandMargin, -kBandMargin, kBandMargin, kBandMargin));
+    if (ring.engine)
+        pox_engine_free(ring.engine);
+    ring = Ring{};
+}
+
+bool PoxicleEffect::offscreen(KWin::EffectWindow *w,
+                              const std::unordered_set<KWin::EffectWindow *> &held) const
+{
+    return KWin::effects->hasActiveFullScreenEffect()
+        || !visible(w) || restoreHeld(w) || held.count(w);
+}
+
+void PoxicleEffect::tickInto(PoxEngine *e, const QRectF &g, double dt,
+                             std::vector<PoxInstance> &out)
+{
+    // A long tail + thin blocks can demand up to POX_MAX_BURSTS*2*(perim/step)
+    // instances. Size the scratch to one full ring's worth so a burst is never
+    // truncated mid-tail (the "odd short particle"). Memory-only; grows to the
+    // largest window seen. See emit_segment's ring_blocks clamp.
+    ensureScratch(g);
+    const size_t n = pox_engine_tick(e, dt, m_scratch.data(), m_scratch.size());
+
+    // poxicle emits surface-local pixels; shift into global logical coords so
+    // KWin's projection matrix lands them around this window on screen. Stored per
+    // source (not one shared list) so paintWindow() can draw each window's
+    // particles in its own paint pass and get correct occlusion.
+    const float ox = float(g.x());
+    const float oy = float(g.y());
+    out.clear();
+    out.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        PoxInstance inst = m_scratch[i];
+        inst.x += ox;
+        inst.y += oy;
+        out.push_back(inst);
+    }
 }
 
 // Ensure the per-frame scratch can hold one full ring's worth of instances for a
@@ -562,30 +645,17 @@ void PoxicleEffect::ensureScratch(const QRectF &g)
 
 void PoxicleEffect::slotWindowActivated(KWin::EffectWindow *w)
 {
-    KWin::EffectWindow *old = m_activeWindow;
-    m_activeWindow = (w && eligible(w)) ? w : nullptr;
+    KWin::EffectWindow *next = (w && eligible(w)) ? w : nullptr;
+    if (next == m_activeWindow)
+        return;   // re-activating the focused window changes nothing
+    m_activeWindow = next;
 
-    // The overlay lives only on the focused window: clear it off the one that
-    // just lost focus so its active-window particles don't linger.
-    if (old && old != m_activeWindow && visible(old)) {
-        const QRectF band = QRectF(old->frameGeometry())
-            .adjusted(-kBandMargin, -kBandMargin, kBandMargin, kBandMargin);
-        KWin::effects->addRepaint(band);
-    }
-    m_activeInstances.clear();
-    if (m_activeEngine && m_activeWindow)
-        pointActiveAt(m_activeWindow);
-
-    // Per-app focus burst (unchanged): a window with its own rule still flares on
-    // focus, independent of — and underneath — the active-window overlay.
-    auto it = m_activeWindow ? m_windows.find(m_activeWindow) : m_windows.end();
-    if (it != m_windows.end()) {
-        const PoxColor c = it->second.color.a >= 0.0f
-            ? it->second.color
-            : PoxColor{0.55f, 0.78f, 1.0f, 1.0f};
-        pox_engine_burst(it->second.engine, 0.0f, c);
-        KWin::effects->addRepaintFull();
-    }
+    // The overlay's animation finishes on the window it started on; the newly
+    // focused window starts its own cleanly from the top. Nothing fires on focus
+    // itself — the old focus burst (two particles from the top-left corner, on
+    // both the overlay and the window's per-app ring) read as stray particles.
+    retire(std::exchange(m_overlay, Ring{}), 0.0, true);
+    startOverlay(next);
 }
 
 void PoxicleEffect::prePaintScreen(KWin::ScreenPrePaintData &data)
@@ -608,12 +678,20 @@ void PoxicleEffect::prePaintScreen(KWin::ScreenPrePaintData &data)
 
         m_active = false;
 
+        // Windows paintWindow() declined to draw last frame; refilled this frame.
+        const std::unordered_set<KWin::EffectWindow *> held = std::exchange(m_held, {});
+
         for (auto &entry : m_windows) {
             KWin::EffectWindow *w = entry.first;
             WinFx &fx = entry.second;
 
-            if (!visible(w) || restoreHeld(w)) {
-                fx.instances.clear();   // hidden, or held back mid un-minimize => don't draw
+            // Off screen (hidden, held back mid un-minimize, under a foreign
+            // transform, or an Overview-style effect): draw nothing, and don't run
+            // the sim on unseen — when the ring comes back it restarts from the top
+            // of a pass rather than popping in part-way through one.
+            if (offscreen(w, held)) {
+                fx.instances.clear();
+                fx.restart = true;
                 continue;
             }
 
@@ -628,56 +706,59 @@ void PoxicleEffect::prePaintScreen(KWin::ScreenPrePaintData &data)
                 applyPanelEdgeMask(w, fx.engine);
             fx.geom = g;
 
-            // A long tail + thin blocks can demand up to POX_MAX_BURSTS*2*(perim/step)
-            // instances. Size the scratch to one full ring's worth so a burst is never
-            // truncated mid-tail (the "odd short particle"). Memory-only; grows to the
-            // largest window seen. See emit_segment's ring_blocks clamp.
-            ensureScratch(g);
-            const size_t n = pox_engine_tick(fx.engine, dt,
-                                             m_scratch.data(), m_scratch.size());
-
-            // poxicle emits surface-local pixels; shift into global logical coords
-            // so KWin's projection matrix lands them around this window on screen.
-            // Stored per-window (not one shared list) so paintWindow() can draw each
-            // window's particles in its own paint pass and get correct occlusion.
-            const float ox = float(g.x());
-            const float oy = float(g.y());
-            fx.instances.clear();
-            for (size_t i = 0; i < n; ++i) {
-                PoxInstance inst = m_scratch[i];
-                inst.x += ox;
-                inst.y += oy;
-                fx.instances.push_back(inst);
+            if (fx.restart) {
+                pox_engine_start(fx.engine);
+                fx.restart = false;
             }
-
+            tickInto(fx.engine, g, dt, fx.instances);
             if (pox_engine_active(fx.engine))
                 m_active = true;
         }
 
-        // The focus-following overlay: tick it against the active window and store
-        // its particles in that window's global coords. Drawn on TOP of the
-        // window's own per-app particles in paintWindow() (independent layer).
-        m_activeInstances.clear();
-        if (m_activeEngine && m_activeWindow && visible(m_activeWindow)
-            && !restoreHeld(m_activeWindow)) {
-            const QRectF g = m_activeWindow->frameGeometry();
-            if (g.size() != m_activeGeom.size())
-                pox_engine_set_surface(m_activeEngine, int(g.width()), int(g.height()), 1);
-            m_activeGeom = g;
-
-            ensureScratch(g);   // hold one full ring; never truncate a tail (see above)
-            const size_t n = pox_engine_tick(m_activeEngine, dt,
-                                             m_scratch.data(), m_scratch.size());
-            const float ox = float(g.x());
-            const float oy = float(g.y());
-            for (size_t i = 0; i < n; ++i) {
-                PoxInstance inst = m_scratch[i];
-                inst.x += ox;
-                inst.y += oy;
-                m_activeInstances.push_back(inst);
+        // The focus-following overlay: tick it against the active window. Drawn on
+        // TOP of the window's own per-app particles in paintWindow().
+        if (m_overlay.engine) {
+            Ring &o = m_overlay;
+            if (offscreen(o.window, held)) {
+                o.instances.clear();
+                o.restart = true;
+            } else {
+                const QRectF g = o.window->frameGeometry();
+                if (g.size() != o.geom.size())
+                    pox_engine_set_surface(o.engine, int(g.width()), int(g.height()), 1);
+                o.geom = g;
+                if (o.restart) {
+                    pox_engine_start(o.engine);
+                    o.restart = false;
+                }
+                tickInto(o.engine, g, dt, o.instances);
+                if (pox_engine_active(o.engine))
+                    m_active = true;
             }
-            if (pox_engine_active(m_activeEngine))
-                m_active = true;
+        }
+
+        // Wound-down rings finishing on the window they started on. Freed once
+        // their engine is idle (the previous frame's ring repaint clears what they
+        // last drew), or as soon as their window leaves the screen.
+        for (auto it = m_draining.begin(); it != m_draining.end();) {
+            Ring &r = *it;
+            if (offscreen(r.window, held)) {
+                freeRing(r);
+                it = m_draining.erase(it);
+                continue;
+            }
+            const QRectF g = r.window->frameGeometry();
+            if (g.size() != r.geom.size())
+                pox_engine_set_surface(r.engine, int(g.width()), int(g.height()), 1);
+            r.geom = g;
+            tickInto(r.engine, g, dt, r.instances);
+            if (!pox_engine_active(r.engine) && r.instances.empty()) {
+                pox_engine_free(r.engine);
+                it = m_draining.erase(it);
+                continue;
+            }
+            m_active = true;
+            ++it;
         }
 
         // External-source streams: copy each bound producer's latest frame from
@@ -740,10 +821,13 @@ void PoxicleEffect::prePaintWindow(KWin::RenderView *view, KWin::EffectWindow *w
     // region-limited paint path.
     auto it = m_windows.find(w);
     const bool perApp = (it != m_windows.end() && !it->second.instances.empty());
-    const bool overlay = (w == m_activeWindow && !m_activeInstances.empty());
+    const bool overlay = (m_overlay.window == w && !m_overlay.instances.empty());
     ExtStream *st = streamFor(w);
     const bool ext = (st && !st->instances.empty());
-    if (visible(w) && (perApp || overlay || ext))
+    const bool fading = std::any_of(m_draining.begin(), m_draining.end(), [w](const Ring &r) {
+        return r.window == w && !r.instances.empty();
+    });
+    if (visible(w) && (perApp || overlay || ext || fading))
         data.setTransformed();
 
     KWin::effects->prePaintWindow(view, w, data);
@@ -780,25 +864,36 @@ bool PoxicleEffect::paintWindow(const KWin::RenderTarget &renderTarget,
     // released the instant its scale settles; a non-affine one (Magic Lamp shows no
     // scale) is held for the timed deadline. prePaintScreen already cleared the
     // timed-held instances; this also keeps the focus overlay off the window.
+    //
+    // Every suppressed frame is recorded in m_held: prePaintScreen then keeps the
+    // window's rings off and paused, and restarts them from the top of a pass once
+    // the transform is over — instead of resuming mid-animation at full strength.
     if (auto rit = m_restore.find(w); rit != m_restore.end()) {
         if (affine) {
             rit->second.sawScale = true;   // affine restore: release on scale settle
+            m_held.insert(w);
             return painted;
         }
-        if (rit->second.sawScale)
+        if (rit->second.sawScale) {
             m_restore.erase(rit);          // that affine restore has settled -> release
-        else if (rit->second.until.count() != 0 && m_lastPresent < rit->second.until)
+        } else if (rit->second.until.count() != 0 && m_lastPresent < rit->second.until) {
+            m_held.insert(w);
             return painted;                // non-affine restore (Magic Lamp) still playing
+        }
     } else if (affine) {
+        m_held.insert(w);
         return painted;                    // foreign affine transform, no restore pending
     }
 
     auto it = m_windows.find(w);
     const bool perApp = (it != m_windows.end() && !it->second.instances.empty());
-    const bool overlay = (w == m_activeWindow && !m_activeInstances.empty());
+    const bool overlay = (m_overlay.window == w && !m_overlay.instances.empty());
     ExtStream *st = streamFor(w);
     const bool ext = (st && !st->instances.empty());
-    if ((!perApp && !overlay && !ext) || !m_gl || !visible(w))
+    const bool fading = std::any_of(m_draining.begin(), m_draining.end(), [w](const Ring &r) {
+        return r.window == w && !r.instances.empty();
+    });
+    if ((!perApp && !overlay && !ext && !fading) || !m_gl || !visible(w))
         return painted;
 
     // poxicle-gl clobbers program / VAO / array buffer / blend and does not
@@ -827,16 +922,24 @@ bool PoxicleEffect::paintWindow(const KWin::RenderTarget &renderTarget,
     // window isn't being transformed this is identity, so it's a no-op at rest.
     mvp.translate(data.xTranslation(), data.yTranslation(), data.zTranslation());
     // Base layer first (per-app OR external-source — mutually exclusive per
-    // window), then the active-window overlay on top. All use the same window
-    // transform, so they stay glued together as the window moves.
+    // window), then any rings still winding down here, then the live active-window
+    // overlay on top. All use the same window transform, so they stay glued
+    // together as the window moves.
     if (perApp)
         pox_gl_render_mvp(m_gl, it->second.instances.data(), it->second.instances.size(),
                           mvp.constData());
     if (ext)
         pox_gl_render_mvp(m_gl, st->instances.data(), st->instances.size(),
                           mvp.constData());
+    if (fading) {
+        for (const Ring &r : m_draining) {
+            if (r.window == w && !r.instances.empty())
+                pox_gl_render_mvp(m_gl, r.instances.data(), r.instances.size(),
+                                  mvp.constData());
+        }
+    }
     if (overlay)
-        pox_gl_render_mvp(m_gl, m_activeInstances.data(), m_activeInstances.size(),
+        pox_gl_render_mvp(m_gl, m_overlay.instances.data(), m_overlay.instances.size(),
                           mvp.constData());
 
     glUseProgram(GLuint(prevProgram));
@@ -859,14 +962,22 @@ void PoxicleEffect::postPaintScreen()
     // the dominant overdraw win on a big display. No particles / invisible => no
     // repaint requested, so KWin can sleep.
     if (m_active) {
+        // `running` (keep frames coming through an empty lead-in / volley gap) only
+        // for rings that were actually ticked — an off-screen ring waits, paused,
+        // and needs no frames until it comes back.
         for (const auto &entry : m_windows) {
+            const WinFx &fx = entry.second;
             if (visible(entry.first))
-                requestRingRepaint(entry.second.geom, entry.second.instances);
+                requestRingRepaint(fx.geom, fx.instances,
+                                   !fx.restart && pox_engine_active(fx.engine));
         }
         // The active window may have no per-app rule (not in m_windows) yet still
         // carry the focus overlay — repaint its ring too.
-        if (m_activeEngine && m_activeWindow && visible(m_activeWindow))
-            requestRingRepaint(m_activeGeom, m_activeInstances);
+        if (m_overlay.engine && visible(m_overlay.window))
+            requestRingRepaint(m_overlay.geom, m_overlay.instances,
+                               !m_overlay.restart && pox_engine_active(m_overlay.engine));
+        for (const Ring &r : m_draining)
+            requestRingRepaint(r.geom, r.instances, pox_engine_active(r.engine));
         // External-source windows live outside m_windows; repaint their rings so
         // the streamed particles keep compositing while the producer is active.
         for (const auto &kv : m_streams) {
@@ -880,27 +991,42 @@ void PoxicleEffect::postPaintScreen()
 
 bool PoxicleEffect::isActive() const
 {
-    return !m_windows.empty() || m_activeEngine != nullptr || !m_streams.empty();
+    return !m_windows.empty() || m_overlay.engine != nullptr || !m_draining.empty()
+        || !m_streams.empty();
 }
 
 void PoxicleEffect::reconfigure(ReconfigureFlags)
 {
     m_config.load();
     // Re-evaluate every window against the new config — windows may now be
-    // enabled/disabled or use a different preset, so tear down and re-attach.
+    // enabled/disabled or use a different preset, so re-attach from scratch. The
+    // old rings fade out quickly where they are (never cut) while the new ones
+    // start clean after their lead-in. None of them may be revived: stale look.
+    for (Ring &r : m_draining) {
+        r.revivable = false;
+        pox_engine_finish(r.engine, kReconfigureFadeS);
+    }
     for (auto &entry : m_windows) {
-        if (entry.second.engine)
-            pox_engine_free(entry.second.engine);
+        Ring r;
+        r.window = entry.first;
+        r.engine = entry.second.engine;
+        r.geom = entry.second.geom;
+        r.restart = entry.second.restart;
+        r.instances = std::move(entry.second.instances);
+        retire(std::move(r), kReconfigureFadeS, false);
     }
     m_windows.clear();
+    retire(std::exchange(m_overlay, Ring{}), kReconfigureFadeS, false);
+
     const auto windows = KWin::effects->stackingOrder();
     for (KWin::EffectWindow *w : windows)
         maybeAttach(w);
 
     // Re-seed the focus-following overlay too (its Active rule may have changed).
+    m_activeResolved = m_config.resolveActive();
     KWin::EffectWindow *aw = KWin::effects->activeWindow();
     m_activeWindow = (aw && eligible(aw)) ? aw : nullptr;
-    rebuildActiveEngine();
+    startOverlay(m_activeWindow);
 
     KWin::effects->addRepaintFull();
 }

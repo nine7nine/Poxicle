@@ -16,8 +16,24 @@
 #define POX_MAX_BURSTS 8
 #define POX_BASE_SEG   200.0   /* tail base length, px (matches BASE_OVERSCROLL_SEG) */
 
+/* Clean starts and finishes. An animation never pops on or off mid-flight:
+ *  - (re)starting waits a short per-engine lead-in, then begins at the TOP of a
+ *    pass with the master gain fading up from zero (never mid-pass);
+ *  - winding down (pox_engine_finish) starts nothing new and lets what is in
+ *    flight play out, fading to zero where the motion itself doesn't;
+ *  - every burst ramps in/out over the edges of its life whatever the tunables. */
+#define POX_LEAD_MIN_S    0.05   /* shortest wait before a (re)started pass begins */
+#define POX_LEAD_SPREAD_S 0.60   /* + seed_phase * this, so independent engines de-sync */
+#define POX_FADE_IN_S     0.30   /* master gain ramp-up when a pass (re)starts */
+#define POX_FADE_OUT_S    0.30   /* master gain glide to zero at the end of a wind-down */
+#define POX_FADE_CONT_S   0.60   /* wind-down length for kinds that loop with no clean end */
+#define POX_BURST_IN      0.08   /* burst life-guard ramps, as fractions of its life */
+#define POX_BURST_OUT     0.15
+#define POX_MAX_DT_S      0.10   /* a longer frame gap means the host was idle — don't leap */
+
 typedef struct {
   double      progress;    /* -1 inactive, else 0..1 eased */
+  double      raw;         /* linear 0..1 life (progress is eased from it) */
   double      head;        /* perimeter position, px */
   PoxColor    color;
   double      due_s;       /* scheduled fire time (0 = none) */
@@ -34,7 +50,8 @@ struct PoxEngine {
 
   PoxTunables tune;            /* global / ambient stream */
 
-  int         ambient;         /* auto-fire bursts */
+  int         ambient;         /* auto-fire bursts (runtime: a wind-down switches it off) */
+  int         want_ambient;    /* configured auto-fire (set_ambient / set_kind); restored on (re)start */
   double      ambient_due_s;
   int         burst_count;     /* ambient fan: slots [0, burst_count) */
   double      burst_spread;
@@ -70,7 +87,14 @@ struct PoxEngine {
   PoxTunables proc_tune;       /* tunables snapshot taken at set_kind time */
   int         proc_cycle;      /* loop counter; advances the palette colour per cycle */
 
-  double      now_s;
+  /* Clean start / finish (see POX_FADE_* and pox_engine_start/finish/resume). */
+  double      gain;            /* master presence, linear 0..1; alpha *= smoothstep(gain) */
+  double      gain_hold_s;     /* gain holds until now >= this (the pass lead-in) */
+  int         finishing;       /* winding down: start nothing new; idle from fin_end_s */
+  int         fin_fade;        /* glide the gain to 0 over the wind-down's last POX_FADE_OUT_S */
+  double      fin_end_s;
+
+  double      now_s;           /* engine clock; starts at 1 s so a time of 0 always means "none" */
   uint32_t    rng;
   double      seed_phase;      /* per-engine phase in [0,1) so independent engines de-sync (0 = legacy) */
 };
@@ -246,6 +270,61 @@ static float pox_envelope(double t, double attack, double release, int curve)
     return lin;
   }
   return 1.0f;
+}
+
+static double smooth01(double x)
+{
+  if (x <= 0.0) return 0.0;
+  if (x >= 1.0) return 1.0;
+  return x * x * (3.0 - 2.0 * x);
+}
+
+/* Kinds driven by the looping proc_* timeline. */
+static int kind_is_geometric(int kind)
+{
+  switch (kind) {
+  case POX_KIND_CORNERS:  case POX_KIND_PULSE_OUT: case POX_KIND_ROTATE:
+  case POX_KIND_PING_PONG: case POX_KIND_LASER:    case POX_KIND_TRACER:
+  case POX_KIND_COMET:    case POX_KIND_SPINNER:   case POX_KIND_RIPPLE:
+  case POX_KIND_CHARGE:   case POX_KIND_SPREAD:    case POX_KIND_RADAR:
+  case POX_KIND_COUNTERSPIN: case POX_KIND_SNAKE:  case POX_KIND_BREATHE:
+  case POX_KIND_STROBE:   case POX_KIND_FIREFLIES:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+/* Geometric kinds whose pass has a real end — the motion completes (arms meet,
+ * bolts land, the arc shrinks away) — so a wind-down lets the current pass play
+ * out. The rest (laps, whole-ring glows, ping-pong) loop seamlessly with no end
+ * point, so a wind-down keeps them moving while they fade. */
+static int kind_has_pass_end(int kind)
+{
+  switch (kind) {
+  case POX_KIND_CORNERS: case POX_KIND_PULSE_OUT: case POX_KIND_ROTATE:
+  case POX_KIND_RIPPLE:  case POX_KIND_CHARGE:    case POX_KIND_SPREAD:
+  case POX_KIND_LASER:   case POX_KIND_SPINNER:
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+/* ...and of those, whose pass end already fades to nothing by itself: charge,
+ * spread and laser have built-in end fades; the envelope-driven ones only when
+ * their release is non-zero. Anything else gets the master gain glide. */
+static int pass_end_self_fades(const PoxEngine *e)
+{
+  switch (e->kind) {
+  case POX_KIND_CHARGE: case POX_KIND_SPREAD: case POX_KIND_LASER:
+    return 1;
+  case POX_KIND_CORNERS: case POX_KIND_PULSE_OUT: case POX_KIND_ROTATE:
+  case POX_KIND_RIPPLE:
+    return e->proc_tune.env_release > 0.01f;
+  default:
+    return 0;
+  }
 }
 
 void pox_tunables_default(PoxTunables *t)
@@ -529,7 +608,12 @@ static void emit_burst(PoxEngine *e, const PoxBurst *b,
                 : pox_envelope(p, tt->env_attack, tt->env_release, tt->env_curve);
   double seg_env = pox_envelope(bp, tt->env_attack, 0.0, tt->env_curve);
   double seg    = POX_BASE_SEG * tt->tail_length * 2.0 * seg_env;
-  float  a      = b_env * 0.5f;
+  /* Life guard: whatever the tunables say (zero attack/release, or implode, which
+   * otherwise ends at full alpha), a burst ramps in and out over the edges of its
+   * life instead of popping on or off. */
+  float  life   = (float) (smooth01(b->raw / POX_BURST_IN) *
+                           smooth01((1.0 - b->raw) / POX_BURST_OUT));
+  float  a      = b_env * life * 0.5f;
   double spread = seg * 3.0 * bp;
   double lh = fmod(b->head - spread + e->perim, e->perim);
   double rh = fmod(b->head + spread, e->perim);
@@ -555,6 +639,7 @@ static void burst_begin(PoxEngine *e, int i, double head, PoxColor c)
   b->duration_s = 0.8 / spd;
   b->start_s = e->now_s;
   b->progress = 0.0;
+  b->raw = 0.0;
 }
 
 static void ambient_schedule(PoxEngine *e)
@@ -605,11 +690,12 @@ static void ambient_fire(PoxEngine *e)
 
 static void advance(PoxEngine *e, PoxBurst *b)
 {
-  if (b->start_s <= 0.0 || b->progress < 0.0) return;
+  if (b->progress < 0.0) return;
   double raw = b->duration_s > 0.0
              ? (e->now_s - b->start_s) / b->duration_s : 1.0;
   if (raw < 0.0) raw = 0.0;
   if (raw >= 1.0) { b->progress = -1.0; b->start_s = 0.0; b->duration_s = 0.0; return; }
+  b->raw = raw;
   double inv = 1.0 - raw;
   b->progress = 1.0 - inv * inv * inv;   /* ease-out cubic */
 }
@@ -628,6 +714,8 @@ PoxEngine *pox_engine_new(void)
   e->os_progress = -1.0;
   e->kind = POX_KIND_NONE;
   e->proc_progress = -1.0;
+  e->now_s = 1.0;              /* never 0, so start/due times of 0 unambiguously mean "none" */
+  e->gain = 1.0;               /* fully present unless a (re)start fades it in */
   for (int i = 0; i < POX_MAX_BURSTS; i++)
     e->bursts[i].progress = -1.0;
   e->pal_last = -1;                          /* no colour dealt yet */
@@ -665,9 +753,9 @@ void pox_engine_set_seed(PoxEngine *e, unsigned seed)
   /* Mix so structured seeds (a per-attach counter, a window id, a pointer)
    * disperse well, then take one draw as this engine's phase. Distinct seeds
    * give each engine its own RNG stream (ambient/fireworks timing + colours)
-   * AND its own loop phase (applied in set_kind / set_ambient), so independent
-   * objects — panel vs. active window vs. a per-app window — animate on their
-   * own clock instead of marching in lockstep. */
+   * AND its own start lead-in (applied whenever the animation is armed), so
+   * independent objects — panel vs. active window vs. a per-app window — animate
+   * on their own clock instead of marching in lockstep. */
   uint32_t s = seed * 2654435761u + 0x9e3779b9u;
   s ^= s >> 15;
   e->rng = s ? s : 0x1234567u;
@@ -678,9 +766,12 @@ void pox_engine_set_tunables(PoxEngine *e, const PoxTunables *t) { e->tune = *t;
 
 void pox_engine_set_ambient(PoxEngine *e, int enabled)
 {
+  e->want_ambient = !!enabled;
   if (e->ambient == !!enabled) return;
   e->ambient = !!enabled;
-  if (e->ambient && e->ambient_due_s == 0.0)
+  if (!e->ambient)
+    e->ambient_due_s = 0.0;   /* a stale due time would keep pox_engine_active() true */
+  else if (e->ambient_due_s == 0.0)
     /* Stagger the first auto-burst by this engine's phase so independent
      * ambient/fireworks engines don't all fire on the same frame (the per-engine
      * RNG stream then keeps them drifting). seed_phase is 0 by default. */
@@ -733,6 +824,42 @@ static double proc_duration_ms(int kind, double spd)
   }
 }
 
+/* (Re)start the configured kind from the very beginning. Nothing of this engine
+ * is in flight afterwards; the first pass (or auto-volley) begins after a short
+ * per-engine lead-in, at the TOP of the pass — never part-way through — and the
+ * master gain fades up from zero as it does. The lead-in also de-syncs engines
+ * armed in the same frame (it scales with seed_phase), replacing the old trick of
+ * back-dating the loop, which made a fresh ring appear mid-animation. */
+static void engine_arm(PoxEngine *e)
+{
+  double lead = POX_LEAD_MIN_S + e->seed_phase * POX_LEAD_SPREAD_S;
+
+  e->finishing = 0;
+  e->fin_fade  = 0;
+  e->fin_end_s = 0.0;
+  for (int i = 0; i < POX_MAX_BURSTS; i++) {
+    PoxBurst *b = &e->bursts[i];
+    b->progress = -1.0; b->start_s = 0.0; b->due_s = 0.0; b->duration_s = 0.0;
+  }
+  e->os_edge = -1; e->os_progress = -1.0; e->os_start_s = 0.0;
+  e->proc_cycle = 0;
+  e->reverse = (e->reverse_mode == 1) ? 1 : 0;
+
+  if (kind_is_geometric(e->kind)) {
+    preset_reshuffle(e);   /* shuffle the first pass; tick reshuffles once each pass completes */
+    e->proc_start_s  = e->now_s + lead;
+    e->proc_progress = 0.0;
+    e->gain          = 0.0;
+    e->gain_hold_s   = e->proc_start_s;
+  } else {
+    /* Bursts carry their own attack/release + life guard: no master fade needed. */
+    e->gain        = 1.0;
+    e->gain_hold_s = 0.0;
+    e->ambient       = e->want_ambient;
+    e->ambient_due_s = e->ambient ? e->now_s + lead : 0.0;
+  }
+}
+
 void pox_engine_set_kind(PoxEngine *e, PoxKind kind, int reverse, PoxColor color)
 {
   if (!e) return;
@@ -742,27 +869,15 @@ void pox_engine_set_kind(PoxEngine *e, PoxKind kind, int reverse, PoxColor color
    * every geometric cycle, flipped at the re-arm in tick()). Loop starts
    * forward. */
   e->reverse_mode = reverse;
-  e->reverse      = (reverse == 1) ? 1 : 0;
   /* a < 0 sentinel => no per-app color set; use a cool default tone. */
   e->proc_color = (color.a >= 0.0f) ? color
                                     : (PoxColor){ 0.55f, 0.78f, 1.0f, 1.0f };
-  e->proc_cycle = 0;   /* restart palette stepping for this (re)attach */
 
-  const int geometric = (kind == POX_KIND_CORNERS  || kind == POX_KIND_PULSE_OUT ||
-                         kind == POX_KIND_ROTATE   || kind == POX_KIND_PING_PONG ||
-                         kind == POX_KIND_LASER    || kind == POX_KIND_TRACER    ||
-                         kind == POX_KIND_COMET    || kind == POX_KIND_SPINNER   ||
-                         kind == POX_KIND_RIPPLE   || kind == POX_KIND_CHARGE    ||
-                         kind == POX_KIND_SPREAD   || kind == POX_KIND_RADAR     ||
-                         kind == POX_KIND_COUNTERSPIN || kind == POX_KIND_SNAKE  ||
-                         kind == POX_KIND_BREATHE  || kind == POX_KIND_STROBE    ||
-                         kind == POX_KIND_FIREFLIES);
-
-  if (geometric) {
-    /* Snapshot the tunables (already set by the caller) and arm the looping
-     * timeline; tick() re-arms it on completion so the motion is continuous. */
-    pox_engine_set_ambient(e, 0);
-    preset_reshuffle(e);   /* shuffle the first pass; tick reshuffles once each pass completes */
+  if (kind_is_geometric(kind)) {
+    /* Snapshot the tunables (already set by the caller); tick() re-arms the
+     * timeline on completion so the motion is continuous. */
+    e->ambient = e->want_ambient = 0;
+    e->ambient_due_s   = 0.0;
     e->proc_tune       = e->tune;
     e->proc_duration_s = proc_duration_ms(kind, e->tune.speed) / 1000.0;
     /* Constant-speed motions run linear; the rest ease-out for a nicer pulse. */
@@ -773,11 +888,6 @@ void pox_engine_set_kind(PoxEngine *e, PoxKind kind, int reverse, PoxColor color
                           kind == POX_KIND_COUNTERSPIN || kind == POX_KIND_SNAKE ||
                           kind == POX_KIND_BREATHE || kind == POX_KIND_STROBE    ||
                           kind == POX_KIND_FIREFLIES);
-    /* Back-date the loop start by this engine's phase so independent engines
-     * begin mid-cycle at different points rather than in unison. seed_phase is
-     * 0 unless pox_engine_set_seed() was called, so the default is unchanged. */
-    e->proc_start_s    = e->now_s - e->seed_phase * e->proc_duration_s;
-    e->proc_progress   = 0.0;
   } else {
     e->proc_progress   = -1.0;
     e->proc_start_s    = 0.0;
@@ -786,7 +896,80 @@ void pox_engine_set_kind(PoxEngine *e, PoxKind kind, int reverse, PoxColor color
      * beam from tick(); NONE is quiet. Give fireworks a denser, tighter fan. */
     e->burst_count  = (kind == POX_KIND_FIREWORKS) ? 6 : 4;
     e->burst_spread = (kind == POX_KIND_FIREWORKS) ? 0.6 : 1.0;
-    pox_engine_set_ambient(e, (kind == POX_KIND_AMBIENT || kind == POX_KIND_FIREWORKS) ? 1 : 0);
+    e->want_ambient = (kind == POX_KIND_AMBIENT || kind == POX_KIND_FIREWORKS) ? 1 : 0;
+  }
+  engine_arm(e);
+}
+
+void pox_engine_start(PoxEngine *e)
+{
+  if (e) engine_arm(e);
+}
+
+void pox_engine_finish(PoxEngine *e, double max_s)
+{
+  if (!e) return;
+  double end  = e->now_s;   /* nothing in flight => idle right away */
+  int    fade = 0;          /* does something need the master gain glide? */
+
+  /* Start nothing new: no more auto-volleys, no volley slots still waiting. */
+  e->ambient = 0;
+  e->ambient_due_s = 0.0;
+  for (int i = 0; i < POX_MAX_BURSTS; i++) {
+    PoxBurst *b = &e->bursts[i];
+    if (b->progress < 0.0) { b->due_s = 0.0; continue; }
+    double b_end = b->start_s + b->duration_s;   /* in flight: its life guard fades it out */
+    if (b_end > end) end = b_end;
+  }
+
+  if (e->proc_progress >= 0.0) {
+    if (e->now_s < e->proc_start_s) {
+      e->proc_progress = -1.0;               /* still in its lead-in: nothing on screen */
+    } else if (kind_has_pass_end(e->kind)) {
+      double p_end = e->proc_start_s + e->proc_duration_s;   /* play this pass out */
+      if (p_end > end) end = p_end;
+      if (!pass_end_self_fades(e)) fade = 1;
+    } else {
+      double c_end = e->now_s + POX_FADE_CONT_S;             /* keep moving, fade away */
+      if (c_end > end) end = c_end;
+      fade = 1;
+    }
+  }
+
+  if (e->os_edge >= 0 && e->os_progress >= 0.0) {
+    double o_end = e->os_start_s > 0.0 ? e->os_start_s + e->os_duration_s
+                                       : e->now_s + POX_FADE_OUT_S;   /* host-driven beam */
+    if (o_end > end) end = o_end;
+    if (e->os_start_s <= 0.0 || e->tune.env_release <= 0.01f) fade = 1;
+  }
+
+  if (max_s > 0.0 && e->now_s + max_s < end) { end = e->now_s + max_s; fade = 1; }
+  if (e->finishing) {                          /* never prolong a wind-down already running */
+    if (e->fin_end_s < end) end = e->fin_end_s;
+    else if (e->fin_end_s > end) fade = 1;   /* shortened: it can no longer end on its own */
+    fade |= e->fin_fade;
+  }
+  e->finishing = 1;
+  e->fin_fade  = fade;
+  e->fin_end_s = end;
+}
+
+void pox_engine_resume(PoxEngine *e)
+{
+  if (!e || !e->finishing) return;
+  if (e->now_s >= e->fin_end_s) { engine_arm(e); return; }   /* already gone: start fresh */
+
+  e->finishing   = 0;
+  e->fin_fade    = 0;
+  e->fin_end_s   = 0.0;
+  e->gain_hold_s = 0.0;   /* climb straight back up from wherever the gain glided to */
+
+  if (kind_is_geometric(e->kind)) {
+    if (e->proc_progress < 0.0)   /* its last pass already ended: begin a new one cleanly */
+      engine_arm(e);
+  } else if (e->want_ambient) {
+    e->ambient = 1;
+    ambient_schedule(e);
   }
 }
 
@@ -893,6 +1076,10 @@ static void emit_kind(PoxEngine *e, PoxInstance *out, size_t *count, size_t cap)
    * ping-pong) step one palette colour per loop cycle. "Solid" is a 1-colour
    * palette, so this transparently collapses back to the per-app proc_color. */
   PoxColor col_cycle = preset_palette_color(e, e->proc_cycle, e->proc_color);
+  /* First pass after a (re)start: the lapping trails (tracer, comet, radar wedge,
+   * counter-spin, snake) grow out of their start point instead of appearing at
+   * full length — later passes are seamless continuations of the lap. */
+  double grown = (e->proc_cycle == 0) ? perim * p : HUGE_VAL;
 
   /* Tail envelope: rotate keeps a full tail (always in motion); retract pulls
    * the tail back faster than alpha fades; everything else grows on attack. */
@@ -1010,6 +1197,7 @@ static void emit_kind(PoxEngine *e, PoxInstance *out, size_t *count, size_t cap)
     int    dir  = e->reverse ? -1 : +1;
     const int N = 5;
     double bolt = seg_full * 0.45;
+    if (bolt > grown) bolt = grown;
     for (int k = 0; k < N; k++) {
       double head = fmod(dir * perim * p + (double) k * (perim / N) + 2.0 * perim, perim);
       emit_segment(e, out, count, cap, head, bolt, 0.85f,
@@ -1022,6 +1210,7 @@ static void emit_kind(PoxEngine *e, PoxInstance *out, size_t *count, size_t cap)
     int    dir  = e->reverse ? -1 : +1;
     double head = fmod(dir * perim * p + 2.0 * perim, perim);
     double tail = seg_full * 2.5;
+    if (tail > grown) tail = grown;
     emit_segment(e, out, count, cap, head, tail, 0.85f, col_cycle, -dir, pt, p);
     break;
   }
@@ -1107,12 +1296,15 @@ static void emit_kind(PoxEngine *e, PoxInstance *out, size_t *count, size_t cap)
     int dir = e->reverse ? -1 : +1;
     emit_ring(e, out, count, cap, 0.15f, col_cycle, pt);
     double head = fmod(dir * perim * p + 2.0 * perim, perim);
-    emit_segment(e, out, count, cap, head, seg_full * 3.0, 0.9f, col_cycle, -dir, pt, p);
+    double wedge = seg_full * 3.0;
+    if (wedge > grown) wedge = grown;
+    emit_segment(e, out, count, cap, head, wedge, 0.9f, col_cycle, -dir, pt, p);
     break;
   }
   case POX_KIND_COUNTERSPIN: {
     /* Two trails lapping in opposite directions, crossing twice per lap. */
     double tail = seg_full * 1.2;
+    if (tail > grown) tail = grown;
     double h1 = fmod(+perim * p + 2.0 * perim, perim);
     double h2 = fmod(-perim * p + 2.0 * perim, perim);
     emit_segment(e, out, count, cap, h1, tail, 0.85f, preset_palette_color(e, 0, e->proc_color), -1, pt, p);
@@ -1123,7 +1315,9 @@ static void emit_kind(PoxEngine *e, PoxInstance *out, size_t *count, size_t cap)
     /* A contiguous solid body crawling the perimeter (seed it gapless). */
     int dir = e->reverse ? -1 : +1;
     double head = fmod(dir * perim * p + 2.0 * perim, perim);
-    emit_segment(e, out, count, cap, head, seg_full * 1.6, 0.9f, col_cycle, -dir, pt, p);
+    double body = seg_full * 1.6;
+    if (body > grown) body = grown;
+    emit_segment(e, out, count, cap, head, body, 0.9f, col_cycle, -dir, pt, p);
     break;
   }
   case POX_KIND_BREATHE: {
@@ -1160,12 +1354,53 @@ static void emit_kind(PoxEngine *e, PoxInstance *out, size_t *count, size_t cap)
   }
 }
 
+/* Advance the master gain one frame: hold through the lead-in, fade up after it,
+ * and during a wind-down that needs it glide linearly to land on 0 exactly at
+ * fin_end_s (from wherever it is, so a re-target mid-fade stays continuous). */
+static void gain_advance(PoxEngine *e, double dt)
+{
+  if (e->finishing) {
+    double left = e->fin_end_s - e->now_s;
+    if (left <= 0.0) { e->gain = 0.0; return; }
+    if (e->fin_fade && left < POX_FADE_OUT_S) { e->gain *= left / (left + dt); return; }
+  }
+  if (e->gain < 1.0 && e->now_s >= e->gain_hold_s) {
+    e->gain += dt / POX_FADE_IN_S;
+    if (e->gain > 1.0) e->gain = 1.0;
+  }
+}
+
+/* A wind-down that has run its course: drop whatever is left (already faded to
+ * nothing) so the engine goes idle. finishing stays set until the next start. */
+static void engine_stop(PoxEngine *e)
+{
+  for (int i = 0; i < POX_MAX_BURSTS; i++) {
+    PoxBurst *b = &e->bursts[i];
+    b->progress = -1.0; b->start_s = 0.0; b->due_s = 0.0; b->duration_s = 0.0;
+  }
+  e->ambient = 0; e->ambient_due_s = 0.0;
+  e->proc_progress = -1.0;
+  e->os_edge = -1; e->os_progress = -1.0; e->os_start_s = 0.0;
+  e->gain = 0.0;
+}
+
 size_t pox_engine_tick(PoxEngine *e, double dt, PoxInstance *out, size_t cap)
 {
   size_t count = 0;
   if (!e || e->perim <= 0.0 || !out || cap == 0) return 0;
 
+  /* A frame gap longer than POX_MAX_DT_S means the host was idle (compositor
+   * asleep, window hidden) — advancing by all of it would leap every animation
+   * part-way through. Treat it as one ordinary frame instead. */
+  if (!(dt > 0.0)) dt = 0.0;   /* also rejects NaN */
+  if (dt > POX_MAX_DT_S) dt = POX_MAX_DT_S;
   e->now_s += dt;
+
+  if (e->finishing && e->now_s >= e->fin_end_s) {
+    engine_stop(e);
+    return 0;
+  }
+  gain_advance(e, dt);
 
   /* fire scheduled ambient work */
   if (e->ambient) {
@@ -1186,12 +1421,13 @@ size_t pox_engine_tick(PoxEngine *e, double dt, PoxInstance *out, size_t cap)
   }
 
   /* geometric-kind timeline: advance, then loop for a continuous per-window look.
-   * proc_progress >= 0 is the "armed" flag; proc_start_s may legitimately be 0
-   * (the engine clock starts at 0), so it must not gate this. */
-  if (e->proc_progress >= 0.0 && e->proc_duration_s > 0.0) {
+   * proc_progress >= 0 is the "armed" flag; nothing runs (or is drawn) until the
+   * lead-in has elapsed, so every pass starts from its top. */
+  if (e->proc_progress >= 0.0 && e->proc_duration_s > 0.0 && e->now_s >= e->proc_start_s) {
     double raw = (e->now_s - e->proc_start_s) / e->proc_duration_s;
-    if (raw < 0.0) raw = 0.0;
-    if (raw >= 1.0) {                          /* re-arm: loop the animation */
+    if (raw >= 1.0 && e->finishing && kind_has_pass_end(e->kind)) {
+      e->proc_progress = -1.0;                 /* winding down: that was the last pass */
+    } else if (raw >= 1.0) {                   /* re-arm: loop the animation */
       e->proc_start_s  = e->now_s;
       e->proc_progress = 0.0;
       e->proc_cycle++;                         /* step the palette colour each cycle */
@@ -1205,11 +1441,12 @@ size_t pox_engine_tick(PoxEngine *e, double dt, PoxInstance *out, size_t cap)
                        : 1.0 - (1.0 - raw) * (1.0 - raw) * (1.0 - raw);
     }
   }
-  emit_kind(e, out, &count, cap);
+  if (e->now_s >= e->proc_start_s)
+    emit_kind(e, out, &count, cap);
 
   /* scroll kind: keep re-firing an overscroll beam so it reads as a loop, each
    * fire stepping the palette (host-driven overscroll keeps its own colour). */
-  if (e->kind == POX_KIND_SCROLL && e->os_edge < 0)
+  if (e->kind == POX_KIND_SCROLL && e->os_edge < 0 && !e->finishing)
     pox_engine_fire_overscroll(e, POX_EDGE_TOP,
                                preset_palette_color(e, e->proc_cycle++, e->proc_color));
 
@@ -1229,15 +1466,22 @@ size_t pox_engine_tick(PoxEngine *e, double dt, PoxInstance *out, size_t cap)
   if (e->os_edge >= 0 && e->os_progress >= 0.0)
     emit_overscroll(e, out, &count, cap);
 
+  /* Master gain: the fade-in of a fresh start / the glide-out of a wind-down. */
+  if (e->gain < 1.0) {
+    float g = (float) smooth01(e->gain);
+    for (size_t i = 0; i < count; i++)
+      out[i].color.a *= g;
+  }
   return count;
 }
 
 int pox_engine_active(const PoxEngine *e)
 {
   if (!e) return 0;
+  if (e->finishing && e->now_s >= e->fin_end_s) return 0;   /* wound down */
   if (e->ambient || e->ambient_due_s > 0.0) return 1;
-  if (e->proc_progress >= 0.0) return 1;            /* geometric kind looping */
-  if (e->kind == POX_KIND_SCROLL) return 1;         /* scroll keeps re-firing */
+  if (e->proc_progress >= 0.0) return 1;            /* geometric kind looping (or in its lead-in) */
+  if (e->kind == POX_KIND_SCROLL && !e->finishing) return 1;   /* scroll keeps re-firing */
   if (e->os_edge >= 0 && e->os_progress >= 0.0) return 1;
   for (int i = 0; i < POX_MAX_BURSTS; i++)
     if (burst_active(&e->bursts[i])) return 1;

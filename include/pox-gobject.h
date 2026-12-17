@@ -25,6 +25,10 @@ void           poxicle_engine_set_preset     (PoxicleEngine *self, const char *n
 void           poxicle_engine_set_palette    (PoxicleEngine *self, int palette_id);
 gboolean       poxicle_engine_apply_config   (PoxicleEngine *self, const char *wm_class);
 gboolean       poxicle_engine_apply_panel_config (PoxicleEngine *self);
+void           poxicle_engine_start          (PoxicleEngine *self);
+void           poxicle_engine_finish         (PoxicleEngine *self, double max_seconds);
+void           poxicle_engine_resume         (PoxicleEngine *self);
+gboolean       poxicle_engine_is_active      (PoxicleEngine *self);
 GBytes        *poxicle_engine_tick           (PoxicleEngine *self, double dt);
 GBytes        *poxicle_engine_tick_vertices  (PoxicleEngine *self, double dt);
 

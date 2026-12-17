@@ -156,11 +156,12 @@ void pox_engine_set_corner_radius (PoxEngine *e, int top, int bottom);
 void pox_engine_set_edge_mask (PoxEngine *e, int top, int right, int bottom, int left);
 
 /* Give this engine its own random phase + RNG stream from `seed`. Engines with
- * distinct seeds run their loops and auto-bursts on independent clocks, so two
- * objects created in the same frame (e.g. the panel and the active-window ring)
- * don't animate in lockstep. Call once before set_kind(). The seed is mixed
+ * distinct seeds run their loops and auto-bursts on independent clocks — the
+ * phase sets how long a (re)started animation waits before its first pass — so
+ * two objects created in the same frame (e.g. the panel and the active-window
+ * ring) don't animate in lockstep. Call once before set_kind(). The seed is mixed
  * internally, so a simple per-object counter is fine. Not calling this leaves
- * the engine on the legacy fixed seed / zero phase (unchanged behaviour). */
+ * the engine on the legacy fixed seed / zero phase. */
 void pox_engine_set_seed (PoxEngine *e, unsigned seed);
 
 /* Tunables for the ambient/global stream. Copied; caller keeps ownership. */
@@ -189,6 +190,27 @@ void pox_engine_set_palette_colors (PoxEngine *e, const PoxColor *cols, int n);
  * the kind, so callers need not manage pox_engine_set_ambient() separately. */
 void pox_engine_set_kind    (PoxEngine *e, PoxKind kind, int reverse, PoxColor color);
 
+/* Clean starts and finishes. An animation never pops on or off part-way:
+ *
+ * pox_engine_start — (re)start the configured kind from the beginning (set_kind
+ *   does this too). Anything in flight is dropped, so call it when nothing of this
+ *   engine is on screen — e.g. its window reappears after being hidden. The first
+ *   pass begins after a short per-engine lead-in, at the TOP of the pass, fading
+ *   in.
+ * pox_engine_finish — wind down: start nothing new (no new pass, volley or beam)
+ *   and let what is in flight play out where it is — a pass with a real end runs
+ *   to it, bursts finish their life, endlessly-looping kinds keep moving as they
+ *   fade — fading to zero wherever the motion itself doesn't. `max_s` > 0 caps
+ *   how long that may take (it then fades out within max_s); <= 0 lets it run its
+ *   course. pox_engine_active() turns 0 once it is all gone. Calling it again can
+ *   only shorten a wind-down.
+ * pox_engine_resume — cancel a wind-down that has not finished yet: the animation
+ *   carries on from where it is (fading back up) instead of restarting; if it had
+ *   already ended, this is pox_engine_start. */
+void pox_engine_start  (PoxEngine *e);
+void pox_engine_finish (PoxEngine *e, double max_s);
+void pox_engine_resume (PoxEngine *e);
+
 /* Fire a burst at perimeter position `pos` (0..1 clockwise from top-left). */
 void pox_engine_burst        (PoxEngine *e, float pos, PoxColor color);
 
@@ -202,7 +224,9 @@ void pox_engine_fire_overscroll (PoxEngine *e, PoxEdge edge, PoxColor color);
 
 /* Advance the sim by `dt` seconds and write up to `cap` instances into `out`.
  * Returns the count written (<= cap; excess is dropped under the draw budget).
- * This is the renderer-agnostic hand-off. */
+ * This is the renderer-agnostic hand-off. A `dt` over 0.1 s is treated as 0.1 s:
+ * a gap that long means the host was idle, and the animation should resume, not
+ * leap ahead. */
 size_t pox_engine_tick       (PoxEngine *e, double dt, PoxInstance *out, size_t cap);
 
 /* Nonzero while anything is still animating — lets the host park its frame loop
