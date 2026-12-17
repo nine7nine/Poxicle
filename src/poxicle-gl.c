@@ -19,6 +19,9 @@ struct PoxGL {
   size_t cap;          /* inst_vbo capacity, in instances */
 };
 
+/* POX_GL_AA_PAD as GLSL text; keep the two equal. */
+#define AA_PAD "1.0"
+
 static const char *VS =
   "#version 300 es\n"
   "precision highp float;\n"
@@ -37,9 +40,13 @@ static const char *VS =
   "  float c = cos(a), s = sin(a);\n"
   "  mat2 R = mat2(c, s, -s, c);\n"
   "  vec2 center = i_pos + vec2(i_size * 0.5);\n"
-  "  vec2 world = center + R * (a_corner * i_size);\n"
+  /* Pad the quad by AA_PAD px each side: the SDF's anti-aliased edge runs half a
+   * pixel PAST the shape, and an unpadded quad clipped it hard (squares and
+   * triangle tips came out jagged). v_local keeps the shape's own unit scale. */
+  "  float ext = i_size + 2.0 * " AA_PAD ";\n"
+  "  vec2 world = center + R * (a_corner * ext);\n"
   "  gl_Position = u_mvp * vec4(world, 0.0, 1.0);\n"
-  "  v_local = a_corner;\n"
+  "  v_local = a_corner * (ext / max(i_size, 1e-3));\n"
   "  v_color = i_color;\n"
   "  v_shape = i_shape;\n"
   "}\n";
@@ -173,15 +180,22 @@ static void pox_gl_render_common(PoxGL *r, const PoxInstance *insts, size_t n,
   glBindVertexArray(r->vao);
   glBindBuffer(GL_ARRAY_BUFFER, r->inst_vbo);
 
-  if (n > r->cap) {
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) n * sizeof(PoxInstance), insts, GL_DYNAMIC_DRAW);
-    r->cap = n;
-  } else if (n > 0) {
-    glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr) n * sizeof(PoxInstance), insts);
-  }
+  if (n == 0)
+    return;
 
-  if (n > 0)
-    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei) n);
+  /* Orphan, then fill. A compositor draws several windows a frame through this
+   * one buffer; overwriting storage the GPU may still be reading for the last
+   * draw makes the driver stall (or copy) until that draw finishes. Re-specifying
+   * the store first hands us fresh memory instead. Capacity grows in powers of
+   * two so the store size rarely changes. */
+  if (n > r->cap) {
+    size_t cap = r->cap ? r->cap : 256;
+    while (cap < n) cap *= 2;
+    r->cap = cap;
+  }
+  glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr) (r->cap * sizeof(PoxInstance)), NULL, GL_STREAM_DRAW);
+  glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr) (n * sizeof(PoxInstance)), insts);
+  glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei) n);
 }
 
 void pox_gl_render(PoxGL *r, const PoxInstance *insts, size_t n, int width, int height)

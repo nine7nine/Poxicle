@@ -333,11 +333,11 @@ size_t n = pox_engine_tick(e, dt, buf, 4096);
 <li>Advances the geometric-kind timeline, re-arming it (and stepping the palette / flipping direction) when a loop completes, then emits the current kind.</li>
 <li>Re-fires the <code>SCROLL</code> beam if that kind is active and idle.</li>
 <li>Advances any self-animating overscroll timeline and emits the beam.</li>
-<li>Scales every instance&rsquo;s alpha by the master gain, which carries the fade-in of a fresh start and the fade-out of a wind-down.</li>
+<li>Scales every instance&rsquo;s alpha by the master gain, which carries the fade-in of a fresh start and the fade-out of a wind-down. Alpha is then clamped to 0..1 and instances at zero are dropped. A deep pulse shimmer drives a block&rsquo;s alpha below zero (<code>ambient</code> and <code>fireworks</code> do); an 8-bit target hides that, but on a float (fp16 / HDR) target the premultiplied blend would subtract light and leave dark fringes.</li>
 </ol>
 
 
-<p>It returns the number of instances written, never more than <code>cap</code>; excess is simply dropped under the draw budget. The emit helpers (<code>emit_segment</code>, <code>emit_burst</code>, <code>emit_kind</code>, <code>emit_ring</code>, <code>emit_overscroll</code>) all funnel through <code>emit_segment</code>, which walks a trailing run of blocks, applies the alpha and thickness envelopes, the per-block pulse shimmer, the gap/spread spacing, and the edge-mask cull, then writes each block&rsquo;s <code>PoxInstance</code>. The engine carries its own tiny xorshift PRNG so it needs no external randomness source.</p>
+<p>It returns the number of instances written, never more than <code>cap</code>, each with alpha in (0, 1]; excess is simply dropped under the draw budget. The emit helpers (<code>emit_segment</code>, <code>emit_burst</code>, <code>emit_kind</code>, <code>emit_ring</code>, <code>emit_overscroll</code>) all funnel through <code>emit_segment</code>, which walks a trailing run of blocks, applies the alpha and thickness envelopes, the per-block pulse shimmer, the gap/spread spacing, and the edge-mask cull, then writes each block&rsquo;s <code>PoxInstance</code>. The engine carries its own tiny xorshift PRNG so it needs no external randomness source.</p>
 
 <h2 id="7-per-engine-clocks-and-idle-parking">7. Per-engine clocks and idle parking</h2>
 

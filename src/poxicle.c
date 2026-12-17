@@ -1466,13 +1466,25 @@ size_t pox_engine_tick(PoxEngine *e, double dt, PoxInstance *out, size_t cap)
   if (e->os_edge >= 0 && e->os_progress >= 0.0)
     emit_overscroll(e, out, &count, cap);
 
-  /* Master gain: the fade-in of a fresh start / the glide-out of a wind-down. */
-  if (e->gain < 1.0) {
-    float g = (float) smooth01(e->gain);
-    for (size_t i = 0; i < count; i++)
-      out[i].color.a *= g;
+  /* Master gain (the fade-in of a fresh start / the glide-out of a wind-down),
+   * then clamp alpha to [0,1] and drop what can't be seen. A deep pulse_depth
+   * drives a segment's pulse below zero (ambient and fireworks do). An 8-bit
+   * target clamps that away, but a float (fp16 / HDR) target does not, and the
+   * premultiplied blend then SUBTRACTS light: dark fringes along the ring. The
+   * NaN-safe compare maps NaN to 0. Dropping the zeros also keeps them out of
+   * the host's draw and damage. */
+  const float g = e->gain < 1.0 ? (float) smooth01(e->gain) : 1.0f;
+  size_t kept = 0;
+  for (size_t i = 0; i < count; i++) {
+    float a = out[i].color.a * g;
+    if (!(a > 0.0f))
+      continue;
+    if (a > 1.0f) a = 1.0f;
+    out[kept] = out[i];
+    out[kept].color.a = a;
+    kept++;
   }
-  return count;
+  return kept;
 }
 
 int pox_engine_active(const PoxEngine *e)

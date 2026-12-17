@@ -57,7 +57,7 @@ The renderer's defining choice is that **every particle in a frame is drawn by a
 
   <rect x="230" y="60" width="190" height="70" class="box-hot"/>
   <text x="325" y="84" text-anchor="middle" class="lbl-yel">instance VBO</text>
-  <text x="325" y="102" text-anchor="middle" class="lbl-mut">glBufferSubData: upload the</text>
+  <text x="325" y="102" text-anchor="middle" class="lbl-mut">orphan + glBufferSubData: the</text>
   <text x="325" y="116" text-anchor="middle" class="lbl-mut">structs verbatim, no convert</text>
 
   <rect x="470" y="60" width="190" height="70" class="gpu"/>
@@ -97,21 +97,23 @@ The instance buffer is the `PoxInstance[]` array itself, uploaded with no stagin
 | 4 | `i_color` (vec4) | `offsetof(PoxInstance, color)` | 1 |
 | 5 | `i_shape` (int) | `offsetof(PoxInstance, shape)` | 1 |
 
-The `shape` enum is read as a genuine integer attribute via `glVertexAttribIPointer`. Because the GL attributes alias the C struct fields, the upload is a straight `memcpy` into the VBO — the buffer grows with `glBufferData` only when a frame needs more capacity than before, and otherwise reuses the allocation with `glBufferSubData`.
+The `shape` enum is read as a genuine integer attribute via `glVertexAttribIPointer`. Because the GL attributes alias the C struct fields, the upload is a straight `memcpy` into the VBO. Each draw first **orphans** the buffer (`glBufferData` with no data, `GL_STREAM_DRAW`) and then fills it with `glBufferSubData`. A compositor draws several windows a frame through this one buffer, and overwriting storage the GPU may still be reading for the previous draw makes the driver stall or copy; orphaning hands it fresh memory instead. Capacity grows in powers of two, so the store size rarely changes.
 
 ## 4. The vertex shader: per-particle transforms on the GPU
 
-Each of the four quad corners is expanded into a particle entirely in the vertex shader. It rotates the unit corner by the instance angle, scales it by `i_size`, places it at the instance's centre (`i_pos + size/2`), and projects through a single `u_mvp` matrix:
+Each of the four quad corners is expanded into a particle entirely in the vertex shader. It rotates the unit corner by the instance angle, scales it to the particle's size plus a 1 px anti-aliasing pad on each side, places it at the instance's centre (`i_pos + size/2`), and projects through a single `u_mvp` matrix:
 
 ```glsl
 float a = radians(i_angle);
 mat2  R = mat2(cos(a), sin(a), -sin(a), cos(a));
 vec2  center = i_pos + vec2(i_size * 0.5);
-vec2  world  = center + R * (a_corner * i_size);
+float ext    = i_size + 2.0 * 1.0;          /* POX_GL_AA_PAD each side */
+vec2  world  = center + R * (a_corner * ext);
 gl_Position  = u_mvp * vec4(world, 0.0, 1.0);
+v_local      = a_corner * (ext / i_size);
 ```
 
-The corner position `a_corner` is passed through as `v_local` (the local `[-0.5, 0.5]` coordinate) so the fragment shader can evaluate a shape distance, and `i_color` / `i_shape` are passed through (the shape `flat`, since it must not interpolate). No CPU code ever computes a particle's screen position; the host only supplies the projection.
+The pad matters because the anti-aliased edge runs half a pixel *past* the shape: a quad cut exactly to the shape clipped it, and squares and triangle tips came out hard-edged. `v_local` keeps the shape's own unit scale (the shape spans `[-0.5, 0.5]`, the padded quad a little more), so the fragment shader can evaluate a shape distance, and `i_color` / `i_shape` are passed through (the shape `flat`, since it must not interpolate). No CPU code ever computes a particle's screen position; the host only supplies the projection.
 
 ## 5. The fragment shader: signed-distance shapes
 

@@ -141,9 +141,9 @@ Across all three machines, colour comes from the active **palette**: ambient/fir
 4. Advances the geometric-kind timeline, re-arming it (and stepping the palette / flipping direction) when a loop completes, then emits the current kind.
 5. Re-fires the `SCROLL` beam if that kind is active and idle.
 6. Advances any self-animating overscroll timeline and emits the beam.
-7. Scales every instance's alpha by the master gain, which carries the fade-in of a fresh start and the fade-out of a wind-down.
+7. Scales every instance's alpha by the master gain, which carries the fade-in of a fresh start and the fade-out of a wind-down. Alpha is then clamped to 0..1 and instances at zero are dropped. A deep pulse shimmer drives a block's alpha below zero (`ambient` and `fireworks` do); an 8-bit target hides that, but on a float (fp16 / HDR) target the premultiplied blend would subtract light and leave dark fringes.
 
-It returns the number of instances written, never more than `cap`; excess is simply dropped under the draw budget. The emit helpers (`emit_segment`, `emit_burst`, `emit_kind`, `emit_ring`, `emit_overscroll`) all funnel through `emit_segment`, which walks a trailing run of blocks, applies the alpha and thickness envelopes, the per-block pulse shimmer, the gap/spread spacing, and the edge-mask cull, then writes each block's `PoxInstance`. The engine carries its own tiny xorshift PRNG so it needs no external randomness source.
+It returns the number of instances written, never more than `cap`, each with alpha in (0, 1]; excess is simply dropped under the draw budget. The emit helpers (`emit_segment`, `emit_burst`, `emit_kind`, `emit_ring`, `emit_overscroll`) all funnel through `emit_segment`, which walks a trailing run of blocks, applies the alpha and thickness envelopes, the per-block pulse shimmer, the gap/spread spacing, and the edge-mask cull, then writes each block's `PoxInstance`. The engine carries its own tiny xorshift PRNG so it needs no external randomness source.
 
 ## 7. Per-engine clocks and idle parking
 

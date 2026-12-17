@@ -17,6 +17,12 @@ extern "C" {
 
 typedef struct PoxGL PoxGL;
 
+/* How far a drawn particle can reach past its instance square, in the
+ * instance's pixel units: the anti-aliasing pad around each quad. A rotated
+ * particle also reaches size*(sqrt(2)-1)/2 past its square. A host that damages
+ * only what it draws must grow each instance's bounds by both. */
+#define POX_GL_AA_PAD 1.0f
+
 /* Create the renderer against the CURRENT GLES3 context. NULL on failure. */
 PoxGL *pox_gl_new  (void);
 void   pox_gl_free (PoxGL *r);
