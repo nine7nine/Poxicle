@@ -11,6 +11,7 @@
 #pragma once
 
 #include <effect/effect.h>
+#include <core/region.h>
 
 #include <chrono>
 #include <unordered_map>
@@ -41,8 +42,6 @@ public:
     ~PoxicleEffect() override;
 
     void prePaintScreen(KWin::ScreenPrePaintData &data) override;
-    void prePaintWindow(KWin::RenderView *view, KWin::EffectWindow *w,
-                        KWin::WindowPrePaintData &data) override;
     bool paintWindow(const KWin::RenderTarget &renderTarget,
                      const KWin::RenderViewport &viewport,
                      KWin::EffectWindow *w, int mask,
@@ -143,6 +142,8 @@ private:
     bool offscreen(KWin::EffectWindow *w, const std::unordered_set<KWin::EffectWindow *> &held) const;
     // Tick one engine for a window at geometry g into global-coord instances.
     void tickInto(PoxEngine *e, const QRectF &g, double dt, std::vector<PoxInstance> &out);
+    // Add one ring's drawn particles (or a keep-alive pixel if running) to m_damage.
+    void noteDamage(const QRectF &geom, const std::vector<PoxInstance> &insts, bool running);
 
     void armRestore(KWin::EffectWindow *w);       // start an un-minimize/un-hide hold on w
     bool restoreHeld(KWin::EffectWindow *w) const;// true while w's timed (non-affine) hold runs
@@ -160,10 +161,13 @@ private:
     std::unordered_map<KWin::EffectWindow *, Restore> m_restore; // un-minimize/un-hide holds
     std::vector<PoxInstance>  m_scratch;    // one window's per-frame tick output
     std::vector<PoxInstance>  m_streamScratch;  // one stream's per-frame shm read
+    std::vector<PoxInstance>  m_batch;      // one window's layers, gathered for a single draw
     PoxGL                    *m_gl = nullptr;
     PoxConfig                 m_config;
     std::chrono::milliseconds m_lastPresent{0};
-    bool                      m_active = false;
+    // Where this frame's particles are (logical): added to the frame's paint
+    // region in prePaintScreen, queued as the next frame's repaint in postPaintScreen.
+    KWin::Region              m_damage;
     unsigned                  m_seedSeq = 0;   // per-engine seed source: every engine de-syncs
 
     // Focus-following "active window" overlay: drawn on whichever window has focus,

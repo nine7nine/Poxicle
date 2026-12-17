@@ -132,7 +132,7 @@
 <li><a href="#3-the-per-window-paint-pipeline">The per-window paint pipeline</a></li>
 <li><a href="#4-gl-context-and-state-hygiene">GL context and state hygiene</a></li>
 <li><a href="#5-eligibility-panels-and-edge-masks">Eligibility, panels, and edge masks</a></li>
-<li><a href="#6-ring-only-repaint-and-idle-parking">Ring-only repaint and idle parking</a></li>
+<li><a href="#6-exact-damage-and-idle-parking">Exact damage and idle parking</a></li>
 <li><a href="#7-the-un-minimize-grace">The un-minimize grace</a></li>
 <li><a href="#8-the-poxbridge-receiver">The poxbridge receiver</a></li>
 <li><a href="#9-configuration-the-neutral-config-file">Configuration: the neutral config file</a></li>
@@ -192,11 +192,11 @@
 <li><strong><code>prePaintScreen</code> lost its <code>presentTime</code> argument.</strong> Present time is now derived from <code>data.frame-&gt;targetPageflipTime()</code> (a <code>KWin::OutputFrame</code>), falling back to the last known present when no frame is attached.</li>
 <li><strong>Drawing moved from the whole-scene overlay to per-window <code>paintWindow</code>.</strong> The original drew every window&rsquo;s particles above the entire scene; the port draws each window&rsquo;s particles in its own pass <em>after</em> that window is painted, so they are correctly <strong>occluded by windows stacked above</strong>.</li>
 <li><strong><code>prePaintWindow</code> gained a leading <code>RenderView *</code> parameter.</strong></li>
-<li><strong><code>WindowPrePaintData::devicePaint</code> was removed.</strong> That field used to expand a window&rsquo;s paint region so particles could draw outside its bounding scissor. The only remaining way is to mark the window transformed via <code>data.setTransformed()</code> — done <strong>only</strong> when the window actually has particles this frame, so idle windows stay on the cheap, region-limited path.</li>
+<li><strong><code>WindowPrePaintData::devicePaint</code> was removed.</strong> That field used to expand a window&rsquo;s paint region so particles could draw outside it. The only way left is to mark the window transformed (<code>data.setTransformed()</code>), which also costs KWin its occlusion culling under that window. The engine draws the ring inside the window&rsquo;s frame, so the effect needs neither: it doesn&rsquo;t override <code>prePaintWindow</code> at all.</li>
 </ul>
 
 
-<p>The effect overrides <code>prePaintScreen</code>, <code>prePaintWindow</code>, <code>paintWindow</code>, <code>postPaintScreen</code>, <code>isActive</code>, and <code>reconfigure</code>.</p>
+<p>The effect overrides <code>prePaintScreen</code>, <code>paintWindow</code>, <code>postPaintScreen</code>, <code>isActive</code>, and <code>reconfigure</code>.</p>
 
 <h2 id="3-the-per-window-paint-pipeline">3. The per-window paint pipeline</h2>
 
@@ -239,8 +239,8 @@
   <rect x="270" y="220" width="380" height="90" class="post" rx="6"/>
   <text x="290" y="242" class="lbl-grn">postPaintScreen</text>
   <rect x="290" y="254" width="340" height="34" class="box" rx="6"/>
-  <text x="460" y="275" text-anchor="middle" class="lbl-sm">requestRingRepaint: damage 4 edge strips only</text>
-  <text x="460" y="300" text-anchor="middle" class="lbl-mut">while m_active; else KWin parks (no repaint requested)</text>
+  <text x="460" y="275" text-anchor="middle" class="lbl-sm">addRepaint(m_damage): boxes round the particles</text>
+  <text x="460" y="300" text-anchor="middle" class="lbl-mut">clears them next frame; empty => KWin parks</text>
 
   <line stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" x1="410" y1="110" x2="510" y2="110" class="ln"/>
   <line stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" x1="700" y1="170" x2="460" y2="220" class="ln"/>
@@ -248,9 +248,9 @@
 </div>
 
 
-<p>In <code>prePaintScreen</code>, every tracked engine is advanced with <code>pox_engine_tick(engine, dt, m_scratch, ...)</code> (the scratch buffer holds 4096 instances). poxicle emits surface-local pixels, so each instance&rsquo;s <code>x/y</code> is offset by the window&rsquo;s <code>frameGeometry()</code> to become global logical coordinates and stashed per-window in <code>fx.instances</code>. <code>dt</code> comes from the difference of present timestamps, and the whole advance is gated <code>presentTime &gt; m_lastPresent</code> so a multi-output frame (which fires <code>prePaintScreen</code> once per output) never double-advances the sim.</p>
+<p>In <code>prePaintScreen</code>, every tracked engine is advanced with <code>pox_engine_tick(engine, dt, m_scratch, ...)</code> (the scratch buffer holds 4096 instances). poxicle emits surface-local pixels, so each instance&rsquo;s <code>x/y</code> is offset by the window&rsquo;s <code>frameGeometry()</code> to become global logical coordinates and stashed per-window in <code>fx.instances</code>. <code>dt</code> comes from the difference of present timestamps, and the whole advance is gated <code>presentTime &gt; m_lastPresent</code> so a multi-output frame (which fires <code>prePaintScreen</code> once per output) never double-advances the sim. The same pass builds the frame&rsquo;s damage (§6), which every <code>prePaintScreen</code> call adds to <code>data.paint</code>.</p>
 
-<p>In <code>paintWindow</code>, the projection is <strong>KWin&rsquo;s own</strong>: <code>mvp = viewport.projectionMatrix()</code> — the logical→clip matrix that already handles output scale and transform, column-major exactly as <a href="renderer.gen.html"><code>pox_gl_render_mvp</code></a> wants, with no manual Y-flip. The matrix is then <code>translate</code>d by the window paint data&rsquo;s per-frame translation so the ring tracks interactive moves: particles are positioned from the <em>committed</em> geometry, which lags a drag by a frame or two, and the translation re-applies KWin&rsquo;s in-flight offset so they don&rsquo;t trail. The base layer (a per-app engine or an external stream — mutually exclusive per window) is drawn first, then any rings still winding down on that window, then the focus-following active-window overlay on top.</p>
+<p>In <code>paintWindow</code>, the projection is <strong>KWin&rsquo;s own</strong>: <code>mvp = viewport.projectionMatrix()</code> — the logical→clip matrix that already handles output scale and transform, column-major exactly as <a href="renderer.gen.html"><code>pox_gl_render_mvp</code></a> wants, with no manual Y-flip. The matrix is then <code>translate</code>d by the window paint data&rsquo;s per-frame translation so the ring tracks interactive moves: particles are positioned from the <em>committed</em> geometry, which lags a drag by a frame or two, and the translation re-applies KWin&rsquo;s in-flight offset so they don&rsquo;t trail. The base layer (a per-app engine or an external stream — mutually exclusive per window) comes first, then any rings still winding down on that window, then the focus-following active-window overlay on top. The layers are gathered into one list and drawn with a single upload and instanced draw; instances blend in list order, so the layering is the same as separate draws.</p>
 
 <p><strong>The overlay follows focus without cutting.</strong> Each window the overlay lands on gets its own engine (a <code>Ring</code>). On <code>windowActivated</code> the old ring is wound down with <a href="simulation-core.gen.html#7-per-engine-clocks-and-idle-parking"><code>pox_engine_finish</code></a> and parked in <code>m_draining</code>. It keeps drawing on the window it started on until its pass has played out, while the newly focused window gets a fresh engine that starts at the top of a pass. Nothing fires on focus itself. If focus comes straight back before the old ring has finished, that ring is resumed rather than a second one started. A config reload sends every ring, per-app ones included, through the same path with a 0.3 s cap, so the old look fades out instead of being cut.</p>
 
@@ -262,7 +262,7 @@
 
 <ul>
 <li>Around <code>pox_gl_new()</code>, the effect saves and restores <code>GL_VERTEX_ARRAY_BINDING</code> and <code>GL_ARRAY_BUFFER_BINDING</code>. Otherwise the renderer&rsquo;s VAO stays bound and floods KWin&rsquo;s own draws with <code>GL_INVALID_OPERATION</code> (&ldquo;no array object bound&rdquo;).</li>
-<li>Around every <code>pox_gl_render_mvp</code> in <code>paintWindow</code>, it saves and restores the current program, VAO, array-buffer binding, the blend enable, and the separate blend function — all of which the renderer clobbers.</li>
+<li>Around the one <code>pox_gl_render_mvp</code> call per window in <code>paintWindow</code>, it saves and restores the current program, VAO, array-buffer binding, the blend enable, and the separate blend function — all of which the renderer clobbers.</li>
 </ul>
 
 
@@ -276,11 +276,13 @@
 
 <p>Every engine is given a unique seed (<code>pox_engine_set_seed(engine, ++m_seedSeq)</code>) so multiple rings — the panel, the active overlay, each per-app window — run on <a href="simulation-core.gen.html#7-per-engine-clocks-and-idle-parking">their own clocks</a> rather than animating in lockstep.</p>
 
-<h2 id="6-ring-only-repaint-and-idle-parking">6. Ring-only repaint and idle parking</h2>
+<h2 id="6-exact-damage-and-idle-parking">6. Exact damage and idle parking</h2>
 
-<p>A naive effect would damage each window&rsquo;s whole rectangle every frame. For a translucent (glass) window that forces KWin to recomposite the entire stack behind it across the full window area — cheap for a thin ring, ruinous for a big window. So <code>requestRingRepaint()</code> damages <strong>only the four edge strips</strong> the particles occupy: it computes how deep any block reaches in from its nearest edge, then issues four <code>addRepaint</code> rectangles (top/bottom/left/right) of that thickness plus a <code>kBandMargin = 48</code> px margin. A deep effect grows the band until the strips meet (capped at a full-window band), so the ring is never under-damaged and leaves no trails.</p>
+<p>A naive effect would damage each window&rsquo;s whole rectangle every frame. For a translucent (glass) window that forces KWin to recomposite the entire stack behind it across the full window area — cheap for a thin ring, ruinous for a big window. So the effect damages <strong>only where the particles are</strong>. <code>addRingDamage()</code> files each particle under the window edge nearest its centre and keeps one bounding box per edge, so a pass moving along an edge damages a small box around it, not the whole edge. Each box covers a particle as drawn: the circle round its square (a rotated particle reaches past the corners), the renderer&rsquo;s 1 px anti-aliasing pad (<code>POX_GL_AA_PAD</code>), and a pixel for rounding. The boxes must never come up short: a pixel drawn outside the frame&rsquo;s damage is left in the buffer without KWin knowing (a ghost particle).</p>
 
-<p><code>postPaintScreen</code> requests these bands for every visible window, the active overlay, and every bound stream — but only while <code>m_active</code>, which is reset each frame and set true only when some engine <code>pox_engine_active()</code> is true or a stream has instances. An engine that is running but drew nothing this frame (a start lead-in, a gap between volleys) requests a single pixel instead, which is enough to keep the frame clock and its sim going. When nothing animates, no repaint is requested and <strong>KWin sleeps</strong>. <code>isActive()</code> returns false when there are no tracked windows, no active overlay, and no streams, letting KWin drop the effect from the chain entirely.</p>
+<p>The boxes are rebuilt in <code>m_damage</code> each time the sim advances. Every <code>prePaintScreen</code> adds them to <code>data.paint</code>, so this frame repaints where the particles now are; <code>postPaintScreen</code> queues the same region with <code>addRepaint</code>, so the next frame repaints it again and clears them from where they were. At 2560×1440 that is 2–76× less area than the earlier full-length edge strips (typically 6–28×; ping-pong, spinner and laser gain most, breathe and strobe least because they light the whole ring).</p>
+
+<p>An engine that is running but drew nothing this frame (a start lead-in, a gap between volleys) adds a single pixel instead, which is enough to keep the frame clock and its sim going. When nothing animates <code>m_damage</code> is empty, no repaint is requested and <strong>KWin sleeps</strong>. <code>isActive()</code> returns false when there are no tracked windows, no active overlay, and no streams, letting KWin drop the effect from the chain entirely.</p>
 
 <h2 id="7-the-un-minimize-grace">7. The un-minimize grace</h2>
 
@@ -313,9 +315,9 @@
 <ul>
 <li><strong>Compile the engine in; own the context.</strong> KWin provides the surface and GL context, so the effect links the engine directly and feeds the renderer KWin&rsquo;s projection — a BYOC host.</li>
 <li><strong>Draw per window, after its content.</strong> Per-window passes give correct occlusion by windows stacked above and let each ring be repainted independently.</li>
-<li><strong>Damage the ring, not the window.</strong> Four thin edge strips avoid forcing a full-stack recomposite behind a translucent window — the dominant overdraw cost.</li>
-<li><strong>Park when quiet.</strong> <code>m_active</code> and <code>isActive()</code> let KWin stop repainting, and drop the effect, when no engine is animating.</li>
-<li><strong>Restore GL state.</strong> poxicle-gl never restores; the effect brackets every renderer call by saving and restoring program, VAO, buffers, and blend.</li>
+<li><strong>Damage the particles, not the window.</strong> Per-edge boxes around this frame&rsquo;s particles avoid forcing a full-stack recomposite behind a translucent window, the dominant overdraw cost. Never mark windows transformed: that turns off occlusion culling beneath them.</li>
+<li><strong>Park when quiet.</strong> An empty <code>m_damage</code> and <code>isActive()</code> let KWin stop repainting, and drop the effect, when no engine is animating.</li>
+<li><strong>Restore GL state.</strong> poxicle-gl never restores; the effect brackets its one draw per window by saving and restoring program, VAO, buffers, and blend.</li>
 <li><strong>Hold through warps.</strong> A per-window grace keyed on minimize/restore signals keeps rings from snapping in mid-animation.</li>
 </ul>
 
